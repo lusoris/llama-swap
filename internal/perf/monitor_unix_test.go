@@ -20,6 +20,7 @@ func TestParseRocmSmiLine_ValidLine_v5(t *testing.T) {
 	require.NotNil(t, stat)
 
 	assert.Equal(t, 0, stat.ID)
+	assert.Equal(t, VendorAMD, stat.Vendor)
 	assert.Equal(t, 38, stat.TempC)
 	assert.Equal(t, 39, stat.VramTempC)
 	assert.Equal(t, 20.0, stat.FanSpeedPct)
@@ -39,6 +40,7 @@ func TestParseRocmSmiLine_ValidLine_v7(t *testing.T) {
 	require.NotNil(t, stat)
 
 	assert.Equal(t, 0, stat.ID)
+	assert.Equal(t, VendorAMD, stat.Vendor)
 	assert.Equal(t, 38, stat.TempC)
 	assert.Equal(t, 39, stat.VramTempC)
 	assert.Equal(t, 20.0, stat.FanSpeedPct)

@@ -526,6 +526,7 @@ func TestParseNvidiaSmiLine_ValidLine(t *testing.T) {
 
 	assert.Equal(t, VendorNVIDIA, stat.Vendor)
 	assert.Equal(t, 0, stat.ID)
+	assert.Equal(t, VendorNVIDIA, stat.Vendor)
 	assert.Equal(t, "NVIDIA GeForce RTX 3080", stat.Name)
 	assert.Equal(t, "GPU-12345678-1234-1234-1234-123456789abc", stat.UUID)
 	assert.Equal(t, 65, stat.TempC)

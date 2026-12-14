@@ -71,6 +71,11 @@ type fakeProcess struct {
 	// Stop calls can be in flight simultaneously.
 	stopBlock chan struct{}
 
+	// startEnv is the pending one-shot env; startEnvs records the env each
+	// start consumed, in order. Guarded by mu.
+	startEnv  []string
+	startEnvs [][]string
+
 	runCalls     atomic.Int32
 	stopCalls    atomic.Int32
 	serveCalls   atomic.Int32
@@ -257,6 +262,8 @@ func (f *fakeProcess) EnsureReady(ctx context.Context, _ time.Duration) error {
 	}
 	// Counted as a run: EnsureReady is how the router starts a process now.
 	f.runCalls.Add(1)
+	f.startEnvs = append(f.startEnvs, f.startEnv)
+	f.startEnv = nil
 	f.setStateLocked(process.StateStarting)
 	select {
 	case <-f.runStarted:
@@ -276,6 +283,19 @@ func (f *fakeProcess) EnsureReady(ctx context.Context, _ time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (f *fakeProcess) SetStartEnv(env []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startEnv = append([]string(nil), env...)
+}
+
+// consumedStartEnvs returns the env each start consumed, in order.
+func (f *fakeProcess) consumedStartEnvs() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.startEnvs...)
 }
 
 func (f *fakeProcess) WaitReady(ctx context.Context) error {

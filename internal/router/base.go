@@ -62,6 +62,13 @@ type baseRouter struct {
 
 	runDone chan struct{}
 
+	// placement, when set, makes doSwap place each model through the arbiter
+	// (routing.placement). Nil leaves doSwap unchanged.
+	placement atomic.Pointer[Arbiter]
+	// placementPoll is the wait between readings while placement waits for a
+	// fresh sample; zero means defaultPlacementPoll. Tests shorten it.
+	placementPoll time.Duration
+
 	// testProcessed, when non-nil, receives one event after each handlerReq
 	// or swapDone has been fully processed by run(). Tests use it to wait
 	// for run() to reach a deterministic state without sleeping. serveDone
@@ -256,24 +263,39 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	}
 	wg.Wait()
 
-	// EnsureReady rather than a State() check followed by Run: the router must
-	// not assume anything about the process. Deciding out here means acting on
-	// a snapshot that the process's own run loop can invalidate at any moment —
-	// a TTL unload landing in that window used to leave the swap waiting on a
-	// process nobody was ever going to start (issue #946). EnsureReady makes
-	// the same decision inside the process, where the state is owned.
-	target := b.processes[modelID]
-	err := target.EnsureReady(b.shutdownCtx, timeout)
-	if err != nil && b.shutdownCtx.Err() == nil {
-		// Quiet during shutdown: every in-flight swap fails at once there, and
-		// that is expected rather than worth a warning per model.
-		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
+	var err error
+	if arb := b.placement.Load(); arb != nil {
+		var stoppedAt time.Time
+		if len(toStop) > 0 {
+			stoppedAt = time.Now()
+		}
+		err = b.placedStart(arb, modelID, timeout, stoppedAt)
+	} else {
+		err = b.ensureReady(modelID, timeout)
 	}
 
 	select {
 	case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err}:
 	case <-b.shutdownCtx.Done():
 	}
+}
+
+// ensureReady starts modelID and waits for it to be ready.
+//
+// EnsureReady rather than a State() check followed by Run: the router must
+// not assume anything about the process. Deciding out here means acting on
+// a snapshot that the process's own run loop can invalidate at any moment —
+// a TTL unload landing in that window used to leave the swap waiting on a
+// process nobody was ever going to start (issue #946). EnsureReady makes
+// the same decision inside the process, where the state is owned.
+func (b *baseRouter) ensureReady(modelID string, timeout time.Duration) error {
+	err := b.processes[modelID].EnsureReady(b.shutdownCtx, timeout)
+	if err != nil && b.shutdownCtx.Err() == nil {
+		// Quiet during shutdown: every in-flight swap fails at once there, and
+		// that is expected rather than worth a warning per model.
+		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
+	}
+	return err
 }
 
 func (b *baseRouter) handleShutdown(req shutdownReq) {

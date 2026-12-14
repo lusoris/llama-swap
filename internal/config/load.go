@@ -356,6 +356,9 @@ func finalizeRouting(config *Config) error {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
+	if config.Routing.Placement && config.Performance.Disabled {
+		return fmt.Errorf("routing.placement needs performance monitoring: performance.disabled must be false")
+	}
 	for modelID := range config.Routing.Scheduler.Settings.Fifo.Priority {
 		if _, found := config.RealModelName(modelID); !found {
 			return fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)

@@ -10,11 +10,27 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/perf"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
+
+// enablePlacement turns on arbiter placement in the local router when
+// routing.placement is set. A router that cannot place is an error: the option
+// is never silently ignored.
+func enablePlacement(cfg config.Config, local router.LocalRouter, arbiter *router.Arbiter) error {
+	if !cfg.Routing.Placement {
+		return nil
+	}
+	placer, ok := local.(interface{ SetPlacement(*router.Arbiter) })
+	if !ok {
+		return fmt.Errorf("routing.placement: %T cannot place models", local)
+	}
+	placer.SetPlacement(arbiter)
+	return nil
+}
 
 // arbiterAPIVersion is carried in every /api/arbiter response; a change to
 // the shape of these responses bumps it.

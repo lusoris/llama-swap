@@ -409,6 +409,7 @@ func parseRocmSmiLine(header string, line string, loggers ...*logmon.Monitor) *G
 
 	result := &GpuStat{
 		Timestamp: time.Now(),
+		Vendor:    VendorAMD,
 		ID:        -1,
 	}
 	var meta rocmSmiMeta

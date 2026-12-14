@@ -10,7 +10,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -119,6 +121,11 @@ type ProcessCommand struct {
 	// process. Defaults to cmdWaitDelay; tests override it to keep the
 	// pipe-close backstop from dominating their runtime.
 	waitDelay time.Duration
+
+	// startEnv holds the one-shot environment for the next start; see
+	// SetStartEnv. Guarded by startEnvMu: set by callers, consumed by run().
+	startEnvMu sync.Mutex
+	startEnv   []string
 
 	startCh     chan startReq
 	stopCh      chan stopReq
@@ -585,6 +592,7 @@ func (p *ProcessCommand) newUpstreamCmd(args []string) (*exec.Cmd, context.Cance
 	cmd.Stderr = p.processLogger
 	cmd.Stdout = p.processLogger
 	cmd.Env = append(cmd.Environ(), p.config.Env...)
+	cmd.Env = append(cmd.Env, p.takeStartEnv()...)
 	cmd.Cancel = func() error { return p.sendStopSignal(cmd) }
 	cmd.WaitDelay = p.waitDelay
 	setProcAttributes(cmd)
@@ -924,6 +932,23 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 		}
 	}
 	<-cmdDone
+}
+
+// SetStartEnv implements Process.
+func (p *ProcessCommand) SetStartEnv(env []string) {
+	p.startEnvMu.Lock()
+	defer p.startEnvMu.Unlock()
+	p.startEnv = slices.Clone(env)
+}
+
+// takeStartEnv returns the pending one-shot environment and clears it, so only
+// the start that takes it sees it.
+func (p *ProcessCommand) takeStartEnv() []string {
+	p.startEnvMu.Lock()
+	defer p.startEnvMu.Unlock()
+	env := p.startEnv
+	p.startEnv = nil
+	return env
 }
 
 func (p *ProcessCommand) ID() string {

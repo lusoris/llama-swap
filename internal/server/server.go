@@ -239,6 +239,11 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		return nil, fmt.Errorf("creating peer router: %w", err)
 	}
 
+	arbiter := router.NewArbiter(newGpuProbe(perfMon, cfg.Performance.Every))
+	if err := enablePlacement(cfg, local, arbiter); err != nil {
+		return nil, err
+	}
+
 	if st == nil {
 		return nil, fmt.Errorf("store is required")
 	}
@@ -257,7 +262,7 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		activeProfile: cfg.Hooks.OnStartup.Profile,
 		local:         local,
 		peer:          peer,
-		arbiter:       router.NewArbiter(newGpuProbe(perfMon, cfg.Performance.Every)),
+		arbiter:       arbiter,
 		shutdownCtx:   shutdownCtx,
 		shutdownFn:    shutdownFn,
 	}

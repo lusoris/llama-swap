@@ -1,22 +1,33 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/perf"
 )
 
-// Placement visibility: once a device is placed, the model process must see
-// that device only. The start path that sets this env is not wired yet; see
-// arbiter.md.
+// Placement wiring: with routing.placement on, doSwap asks the Arbiter for a
+// device, starts the model with that vendor's visibility variable, and feeds
+// the measured memory delta back once the model is ready. See arbiter.md.
 
 // ErrUnknownVendor means the placed device's vendor is unknown, or its
 // identity is not enough to build a visibility variable. The model is not
 // started: running it unrestricted would ignore the placement.
 var ErrUnknownVendor = errors.New("placement: cannot build device visibility")
+
+// defaultPlacementPoll is how often a fresh reading is polled for.
+const defaultPlacementPoll = 250 * time.Millisecond
+
+// SetPlacement turns arbiter placement on for this router. Call it before the
+// router serves requests; nil turns it off.
+func (b *baseRouter) SetPlacement(a *Arbiter) {
+	b.placement.Store(a)
+}
 
 // VisibilityEnv returns the KEY=VALUE entries that restrict a process to
 // device d. Each vendor accepts only an identity that names one device for
@@ -51,4 +62,114 @@ func VisibilityEnv(d Device) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("%w: device %s has vendor %q", ErrUnknownVendor, d.ID, d.Vendor)
 	}
+}
+
+// placedStart places modelID, starts it on the placed device and records its
+// measured footprint. stoppedAt is when the evictions finished, or zero when
+// there were none: placement and the baseline then rest on a reading taken
+// after it.
+func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) error {
+	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
+	defer cancel()
+
+	devs, err := b.freshPool(ctx, arb, stoppedAt, "")
+	if err != nil {
+		return fmt.Errorf("placing %s: %w", modelID, err)
+	}
+	pl, err := arb.Place(ctx, modelID)
+	if err != nil {
+		return fmt.Errorf("placing %s: %w", modelID, err)
+	}
+	dev, env, err := placedDevice(devs, pl)
+	if err != nil {
+		arb.Release(modelID)
+		return fmt.Errorf("placing %s: %w", modelID, err)
+	}
+	b.logger.Infof("%s: placing %s on %s (%s)", b.name, modelID, dev.ID, dev.Name)
+
+	target := b.processes[modelID]
+	target.SetStartEnv(env)
+	err = b.ensureReady(modelID, timeout)
+	target.SetStartEnv(nil) // one start only, even if none happened
+	if err != nil {
+		arb.Release(modelID)
+		return err
+	}
+	arb.Loaded(modelID, dev.ID, b.measureDelta(arb, dev, timeout))
+	return nil
+}
+
+// placedDevice finds the placed device in the reading and builds its env.
+func placedDevice(devs []Device, pl Placement) (Device, []string, error) {
+	for _, d := range devs {
+		if d.ID != pl.Device {
+			continue
+		}
+		env, err := VisibilityEnv(d)
+		return d, env, err
+	}
+	return Device{}, nil, fmt.Errorf("%w: device %s left the pool", ErrProbe, pl.Device)
+}
+
+// measureDelta returns how much memory on dev grew since the baseline, read
+// from a sample taken after the model was ready. A reading that cannot be
+// taken is logged and counts as 0 (unmeasured), never as a guess.
+func (b *baseRouter) measureDelta(arb *Arbiter, dev Device, timeout time.Duration) int {
+	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
+	defer cancel()
+	devs, err := b.freshPool(ctx, arb, time.Now(), dev.ID)
+	if err != nil {
+		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
+		return 0
+	}
+	for _, d := range devs {
+		if d.ID == dev.ID {
+			return max(0, (d.TotalMB-d.FreeMB)-(dev.TotalMB-dev.FreeMB))
+		}
+	}
+	b.logger.Warnf("%s: footprint not measured: %s left the pool", b.name, dev.ID)
+	return 0
+}
+
+// freshPool reads the pool until the devices named by only (all when empty)
+// were sampled after notBefore; a zero notBefore takes the first reading. The
+// wait is bounded by ctx and by a poll count derived from it.
+func (b *baseRouter) freshPool(ctx context.Context, arb *Arbiter, notBefore time.Time, only string) ([]Device, error) {
+	poll := b.placementPoll
+	if poll <= 0 {
+		poll = defaultPlacementPoll
+	}
+	limit := 1
+	if dl, ok := ctx.Deadline(); ok {
+		limit += int(time.Until(dl) / poll)
+	}
+	for i := 0; i < limit; i++ {
+		devs, err := arb.Pool(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if sampledAfter(devs, notBefore, only) {
+			return devs, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: no reading after %s: %w", ErrProbe, notBefore.Format(time.TimeOnly), ctx.Err())
+		case <-time.After(poll):
+		}
+	}
+	return nil, fmt.Errorf("%w: no reading after %s", ErrProbe, notBefore.Format(time.TimeOnly))
+}
+
+// sampledAfter reports whether the device named by only, or every device when
+// only is empty, was sampled after t. A zero t is always satisfied.
+func sampledAfter(devs []Device, t time.Time, only string) bool {
+	if t.IsZero() {
+		return true
+	}
+	for _, d := range devs {
+		if (only == "" || d.ID == only) && !d.Sampled.After(t) {
+			return false
+		}
+	}
+	return true
 }

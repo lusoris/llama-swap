@@ -1,14 +1,258 @@
 package router
 
 import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/perf"
+	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func ordinal(i int) *int { return &i }
+
+// funcProbe measures the pool through a test function; every call counts.
+type funcProbe struct {
+	calls atomic.Int32
+	fn    func() ([]Device, error)
+}
+
+func (p *funcProbe) Devices(context.Context) ([]Device, error) {
+	p.calls.Add(1)
+	return p.fn()
+}
+
+// staticPool returns devs, each freshly sampled on every call.
+func staticPool(devs ...Device) func() ([]Device, error) {
+	return func() ([]Device, error) {
+		out := make([]Device, len(devs))
+		for i, d := range devs {
+			d.Sampled = time.Now()
+			out[i] = d
+		}
+		return out, nil
+	}
+}
+
+// newPlacementBase builds a baseRouter without a run loop so a test can call
+// doSwap and read its SwapDone itself.
+func newPlacementBase(t *testing.T, procs map[string]process.Process, arb *Arbiter) *baseRouter {
+	t.Helper()
+	b, err := newBaseRouter("test", config.Config{HealthCheckTimeout: 5}, procs, logmon.NewWriter(io.Discard), &stubPlanner{})
+	require.NoError(t, err)
+	b.placementPoll = time.Millisecond
+	if arb != nil {
+		b.SetPlacement(arb)
+	}
+	t.Cleanup(b.shutdownFn)
+	return b
+}
+
+// swap runs doSwap and returns the SwapDone it sent.
+func swap(t *testing.T, b *baseRouter, model string, toStop ...string) scheduler.SwapDone {
+	t.Helper()
+	go b.doSwap(model, toStop)
+	select {
+	case ev := <-b.swapDoneCh:
+		return ev
+	case <-t.Context().Done():
+		t.Fatalf("doSwap(%s) sent no SwapDone", model)
+		return scheduler.SwapDone{}
+	}
+}
+
+func readyFake(id string) *fakeProcess {
+	f := newFakeProcess(id)
+	f.autoReady = true
+	return f
+}
+
+var (
+	nvidiaA = Device{ID: "GPU-aaaa", Name: "A", Vendor: perf.VendorNVIDIA, UUID: "GPU-aaaa", TotalMB: 24000, FreeMB: 24000}
+	nvidiaB = Device{ID: "GPU-bbbb", Name: "B", Vendor: perf.VendorNVIDIA, UUID: "GPU-bbbb", TotalMB: 24000, FreeMB: 24000}
+)
+
+func TestRouter_Placement_OffDoesNotPlace(t *testing.T) {
+	m := readyFake("m")
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, nil)
+
+	ev := swap(t, b, "m")
+	require.NoError(t, ev.Err)
+	assert.Equal(t, [][]string{nil}, m.consumedStartEnvs(), "no env without placement")
+}
+
+func TestRouter_Placement_On_PlacesAndSetsEnv(t *testing.T) {
+	m := readyFake("m")
+	probe := &funcProbe{fn: staticPool(nvidiaA)}
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(probe))
+
+	ev := swap(t, b, "m")
+	require.NoError(t, ev.Err)
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-aaaa"}}, m.consumedStartEnvs())
+	assert.Positive(t, probe.calls.Load())
+}
+
+func TestRouter_Placement_ProbeErrorFailsClosed(t *testing.T) {
+	m := readyFake("m")
+	probe := &funcProbe{fn: func() ([]Device, error) { return nil, errors.New("no reading") }}
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(probe))
+
+	ev := swap(t, b, "m")
+	require.Error(t, ev.Err)
+	assert.ErrorIs(t, ev.Err, ErrProbe)
+	assert.Zero(t, m.runCalls.Load(), "process must not start")
+}
+
+func TestRouter_Placement_NoFitFailsClosed(t *testing.T) {
+	m := readyFake("m")
+	full := nvidiaA
+	full.FreeMB = 100
+	arb := NewArbiter(&funcProbe{fn: staticPool(full)})
+	arb.Loaded("m", full.ID, 8000)
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
+
+	ev := swap(t, b, "m")
+	assert.ErrorIs(t, ev.Err, ErrNoFit)
+	assert.Zero(t, m.runCalls.Load(), "process must not start")
+}
+
+// A saturated device listed first and an idle one second: the idle one wins.
+func TestRouter_Placement_SaturatedDeviceAndIdleDevice(t *testing.T) {
+	m := readyFake("m")
+	busy := nvidiaA
+	busy.FreeMB = 500
+	arb := NewArbiter(&funcProbe{fn: staticPool(busy, nvidiaB)})
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
+
+	ev := swap(t, b, "m")
+	require.NoError(t, ev.Err)
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-bbbb"}}, m.consumedStartEnvs())
+}
+
+func TestRouter_Placement_UnknownVendorFailsClosed(t *testing.T) {
+	m := readyFake("m")
+	d := nvidiaA
+	d.Vendor = ""
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(&funcProbe{fn: staticPool(d)}))
+
+	ev := swap(t, b, "m")
+	assert.ErrorIs(t, ev.Err, ErrUnknownVendor)
+	assert.Zero(t, m.runCalls.Load(), "process must not start")
+}
+
+// A failed placement releases the fence it took, so the device is not lost.
+func TestRouter_Placement_FailureReleasesFence(t *testing.T) {
+	m := readyFake("m")
+	m.ensureErr = errors.New("boom")
+	other := readyFake("other")
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	b := newPlacementBase(t, map[string]process.Process{"m": m, "other": other}, arb)
+
+	require.Error(t, swap(t, b, "m").Err)
+	require.NoError(t, swap(t, b, "other").Err, "device must be free for the next unmeasured model")
+}
+
+// Loaded is called with the used-memory growth measured after ready.
+func TestRouter_Placement_RecordsMeasuredDelta(t *testing.T) {
+	m := readyFake("m")
+	var mu sync.Mutex
+	free := 24000
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		d := nvidiaA
+		d.FreeMB = free
+		d.Sampled = time.Now()
+		if m.State() == process.StateReady {
+			d.FreeMB = free - 7000 // the model's weights landed
+		}
+		return []Device{d}, nil
+	}}
+	arb := NewArbiter(probe)
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
+
+	require.NoError(t, swap(t, b, "m").Err)
+
+	// The recorded footprint now gates placement: a device with less free
+	// memory than the measured 7000 MB no longer fits.
+	small := nvidiaA
+	small.FreeMB = 6999
+	arb2 := arb
+	arb2.probe = &funcProbe{fn: staticPool(small)}
+	_, err := arb2.Place(context.Background(), "m")
+	assert.ErrorIs(t, err, ErrNoFit)
+
+	roomy := nvidiaA
+	roomy.FreeMB = 7000
+	arb2.probe = &funcProbe{fn: staticPool(roomy)}
+	p, err := arb2.Place(context.Background(), "m")
+	require.NoError(t, err)
+	assert.Equal(t, 7000, p.NeedMB)
+}
+
+// A reading older than the end of the evictions is not used: the swap waits
+// for a newer one.
+func TestRouter_Placement_WaitsForReadingAfterEviction(t *testing.T) {
+	m, old := readyFake("m"), readyFake("old")
+	old.setState(process.StateReady)
+	var stale atomic.Bool
+	stale.Store(true)
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		d := nvidiaA
+		d.Sampled = time.Now()
+		if stale.Load() {
+			d.Sampled = time.Now().Add(-time.Hour)
+			stale.Store(false) // the next reading is fresh
+		}
+		return []Device{d}, nil
+	}}
+	b := newPlacementBase(t, map[string]process.Process{"m": m, "old": old}, NewArbiter(probe))
+
+	require.NoError(t, swap(t, b, "m", "old").Err)
+	assert.GreaterOrEqual(t, probe.calls.Load(), int32(2), "stale reading must be re-polled")
+}
+
+// With no fresh reading in time the swap fails closed.
+func TestRouter_Placement_NeverFreshFailsClosed(t *testing.T) {
+	m, old := readyFake("m"), readyFake("old")
+	old.setState(process.StateReady)
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		d := nvidiaA
+		d.Sampled = time.Now().Add(-time.Hour)
+		return []Device{d}, nil
+	}}
+	b := newPlacementBase(t, map[string]process.Process{"m": m, "old": old}, NewArbiter(probe))
+	b.config.HealthCheckTimeout = 1
+
+	ev := swap(t, b, "m", "old")
+	assert.ErrorIs(t, ev.Err, ErrProbe)
+	assert.Zero(t, m.runCalls.Load())
+}
+
+// The env is for one start only: a start that never happens (model already
+// ready) must not leave it pending for a later one.
+func TestRouter_Placement_EnvDoesNotOutliveTheSwap(t *testing.T) {
+	m := readyFake("m")
+	m.setState(process.StateReady)
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
+
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.Zero(t, m.runCalls.Load(), "already ready: no start")
+
+	m.setState(process.StateStopped)
+	b.SetPlacement(nil)
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.Equal(t, [][]string{nil}, m.consumedStartEnvs(), "stale placement env leaked into a later start")
+}
 
 func TestRouter_VisibilityEnv(t *testing.T) {
 	cases := []struct {
