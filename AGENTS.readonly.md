@@ -101,7 +101,7 @@ praetorctl audit
 
 Only use these technologies:
 
-- Go, at least the version `go.mod` names
+- Go 1.26+
 - Typescript, Vite and Svelte 5 for UI (ui/)
 - Docker
 - Kubernetes (API, e.g. client-go) for cmd/kubeswap ONLY
