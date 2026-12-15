@@ -357,13 +357,14 @@ func TestStart_RetriesWhenGpuCollectorRestartFails(t *testing.T) {
 		{err: ErrNoGpuTool},
 		{err: errors.New("nvidia-smi start failed")},
 	}}
-	m, gpuCh := newGpuTestMonitor(t, f)
+	m, _ := newGpuTestMonitor(t, f)
 
 	m.Start()
 	defer m.Stop()
 
-	waitGpuStat(t, gpuCh, 1)
-	waitGpuStat(t, gpuCh, 4)
+	// the subscriber channel can drop the later sample; the ring keeps both
+	waitGpuRing(t, m, 1)
+	waitGpuRing(t, m, 4)
 	assert.Equal(t, 4, f.callCount())
 }
 
@@ -402,13 +403,14 @@ func TestStart_GpuRestartWaitDoublesUpToMax(t *testing.T) {
 		{noSample: true},
 		{noSample: true},
 	}}
-	m, gpuCh := newGpuTestMonitor(t, f)
+	m, _ := newGpuTestMonitor(t, f)
 
 	m.Start()
 	defer m.Stop()
 
-	waitGpuStat(t, gpuCh, 1)
-	waitGpuStat(t, gpuCh, 6)
+	// the subscriber channel can drop the later sample; the ring keeps both
+	waitGpuRing(t, m, 1)
+	waitGpuRing(t, m, 6)
 	assert.Equal(t, []time.Duration{
 		5 * time.Second,
 		10 * time.Second,
