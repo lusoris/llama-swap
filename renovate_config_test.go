@@ -11,6 +11,9 @@ import (
 	"testing"
 )
 
+// The hand-written config is small, so cap every package rule scan.
+const maxRenovatePackageRules = 64
+
 type renovateConfig struct {
 	CustomManagers []renovateCustomManager `json:"customManagers"`
 	PackageRules   []renovatePackageRule   `json:"packageRules"`
@@ -37,6 +40,13 @@ type renovatePackageRule struct {
 	Constraints       map[string]string `json:"constraints"`
 	AllowedVersions   string            `json:"allowedVersions"`
 	Enabled           *bool             `json:"enabled"`
+}
+
+func checkRenovateRuleCount(rules []renovatePackageRule) error {
+	if len(rules) > maxRenovatePackageRules {
+		return fmt.Errorf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
+	}
+	return nil
 }
 
 func loadRenovateConfig(t *testing.T, path string) renovateConfig {
@@ -66,6 +76,9 @@ func findCUDAManager(t *testing.T, cfg renovateConfig) renovateCustomManager {
 
 func findCUDAPackageRule(t *testing.T, cfg renovateConfig) (renovatePackageRule, int) {
 	t.Helper()
+	if err := checkRenovateRuleCount(cfg.PackageRules); err != nil {
+		t.Fatal(err)
+	}
 	for idx, rule := range cfg.PackageRules {
 		if slices.Contains(rule.MatchFileNames, "docker/unified/build-image.sh") &&
 			slices.Contains(rule.MatchDepNames, "nvidia/cuda") {
@@ -251,6 +264,9 @@ func checkUpdateTypesExact(t *testing.T, ruleIdx int, matchUpdateTypes []string)
 
 func checkNoOtherRuleDisablesDigest(t *testing.T, cfg renovateConfig, ruleIdx int) {
 	t.Helper()
+	if err := checkRenovateRuleCount(cfg.PackageRules); err != nil {
+		t.Fatal(err)
+	}
 	for i, otherRule := range cfg.PackageRules {
 		if i == ruleIdx {
 			continue
@@ -443,6 +459,9 @@ func TestUnifiedDocker_CUDADefaultsMatchBuildScript(t *testing.T) {
 }
 
 func checkNpmArtifactStepPinnedBelow12(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	var matchingIndices []int
 	for idx, r := range rules {
 		if slices.Contains(r.MatchManagers, "npm") && r.Constraints != nil && r.Constraints["npm"] == ">=11 <12" {
@@ -459,6 +478,9 @@ func checkNpmArtifactStepPinnedBelow12(rules []renovatePackageRule) error {
 }
 
 func checkGoDirectiveBumped(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	var matchingIndices []int
 	for idx, rule := range rules {
 		if slices.Contains(rule.MatchManagers, "gomod") &&
@@ -583,7 +605,10 @@ func TestRenovate_NpmArtifactStepPinnedBelow12(t *testing.T) {
 	})
 }
 
-func findMatchingSemgrepPythonRules(rules []renovatePackageRule) []renovatePackageRule {
+func findMatchingSemgrepPythonRules(rules []renovatePackageRule) ([]renovatePackageRule, error) {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return nil, err
+	}
 	var matching []renovatePackageRule
 	for _, rule := range rules {
 		if slices.Contains(rule.MatchFileNames, ".github/workflows/semgrep.yml") &&
@@ -591,7 +616,7 @@ func findMatchingSemgrepPythonRules(rules []renovatePackageRule) []renovatePacka
 			matching = append(matching, rule)
 		}
 	}
-	return matching
+	return matching, nil
 }
 
 func validateSemgrepPythonRule(rule renovatePackageRule) error {
@@ -605,6 +630,9 @@ func validateSemgrepPythonRule(rule renovatePackageRule) error {
 }
 
 func detectWrongFileSemgrepPythonRule(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	for _, rule := range rules {
 		if slices.Contains(rule.MatchDepNames, "python") &&
 			!slices.Contains(rule.MatchFileNames, ".github/workflows/semgrep.yml") {
@@ -615,7 +643,10 @@ func detectWrongFileSemgrepPythonRule(rules []renovatePackageRule) error {
 }
 
 func checkSemgrepPythonRule(rules []renovatePackageRule) (renovatePackageRule, error) {
-	matching := findMatchingSemgrepPythonRules(rules)
+	matching, err := findMatchingSemgrepPythonRules(rules)
+	if err != nil {
+		return renovatePackageRule{}, err
+	}
 	if len(matching) > 1 {
 		return renovatePackageRule{}, fmt.Errorf("duplicate: found %d matching rules", len(matching))
 	}
@@ -788,6 +819,9 @@ func TestRenovate_SemgrepWorkflowPythonHeldBelow315(t *testing.T) {
 }
 
 func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (renovatePackageRule, error) {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return renovatePackageRule{}, err
+	}
 	var hold renovatePackageRule
 	count := 0
 	for _, rule := range rules {
@@ -831,6 +865,20 @@ func checkUITypescriptSkips70(rules []renovatePackageRule) error {
 
 func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
 	t.Helper()
+	t.Run("too_many_rules", func(t *testing.T) {
+		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
+		want := fmt.Sprintf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
+		if err := check(rules); err == nil || err.Error() != want {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	})
+	t.Run("at_rule_limit", func(t *testing.T) {
+		rules := make([]renovatePackageRule, maxRenovatePackageRules)
+		rules[len(rules)-1] = valid
+		if err := check(rules); err != nil {
+			t.Fatal(err)
+		}
+	})
 	wrongManager, wrongFile, wrongDep := valid, valid, valid
 	wrongManager.MatchManagers = []string{"pip"}
 	wrongFile.MatchFileNames = []string{"other.json"}
