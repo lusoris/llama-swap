@@ -180,7 +180,7 @@ func (s *Server) handleAPIUnloadAll(w http.ResponseWriter, r *http.Request) {
 // handleAPIUnloadModel stops a single named local process.
 func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 	requested := strings.TrimPrefix(r.PathValue("model"), "/")
-	realName, found := s.cfg.RealModelName(requested)
+	modelCfg, realName, found := s.cfg.FindConfig(requested)
 	if !found {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "model not found")
 		return
@@ -189,9 +189,32 @@ func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 		return
 	}
-	s.local.Unload(0, realName)
+	timeout, err := parseUnloadTimeout(r.URL.Query()["timeout"], modelCfg.UnloadTimeout)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.local.Unload(timeout, realName)
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))
+}
+
+// parseUnloadTimeout validates the optional "timeout" query values of the
+// model unload route. No value yields 0 (use the configured unloadTimeout);
+// otherwise exactly one base-10 integer in [1, maxSeconds] is required.
+func parseUnloadTimeout(values []string, maxSeconds int) (time.Duration, error) {
+	if len(values) == 0 {
+		return 0, nil
+	}
+	invalid := fmt.Errorf("timeout must be a single whole number of seconds from 1 to %d", maxSeconds)
+	if len(values) != 1 {
+		return 0, invalid
+	}
+	n, err := strconv.Atoi(values[0])
+	if err != nil || n < 1 || n > maxSeconds {
+		return 0, invalid
+	}
+	return time.Duration(n) * time.Second, nil
 }
 
 // handleAPIActivity serves paginated activity table rows.

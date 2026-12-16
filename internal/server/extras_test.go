@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
@@ -275,6 +277,85 @@ func TestServer_HandleAPIUnloadModel(t *testing.T) {
 		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/nope", nil))
 		if w.Code != http.StatusNotFound {
 			t.Errorf("status = %d, want 404", w.Code)
+		}
+	})
+}
+
+func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
+	newServer := func() (*Server, *stubRouter) {
+		local := newStubRouter([]string{"m1"}, "")
+		s := newTestServer(local, newStubRouter(nil, ""))
+		s.cfg = config.Config{Models: map[string]config.ModelConfig{"m1": {UnloadTimeout: 600}}}
+		return s, local
+	}
+
+	accepted := []struct {
+		name  string
+		query string
+		want  time.Duration
+	}{
+		{"no parameter", "", 0},
+		{"within bound", "?timeout=60", 60 * time.Second},
+		{"equal to bound", "?timeout=600", 600 * time.Second},
+		{"minimum", "?timeout=1", time.Second},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			s, local := newServer()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if got := local.unloadCalls.Load(); got != 1 {
+				t.Fatalf("unloadCalls = %d, want 1", got)
+			}
+			if len(local.unloadModels) != 1 || local.unloadModels[0] != "m1" {
+				t.Errorf("unloadModels = %v, want [m1]", local.unloadModels)
+			}
+			if local.unloadTimeout != tc.want {
+				t.Errorf("unloadTimeout = %v, want %v", local.unloadTimeout, tc.want)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name  string
+		query string
+	}{
+		{"above bound", "?timeout=601"},
+		{"zero", "?timeout=0"},
+		{"negative", "?timeout=-5"},
+		{"non-integer", "?timeout=abc"},
+		{"empty value", "?timeout="},
+		{"duplicated", "?timeout=60&timeout=70"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			s, local := newServer()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", w.Code)
+			}
+			if !strings.Contains(w.Body.String(), "1 to 600") {
+				t.Errorf("body = %q, want it to name the range 1 to 600", w.Body.String())
+			}
+			if got := local.unloadCalls.Load(); got != 0 {
+				t.Errorf("unloadCalls = %d, want 0", got)
+			}
+		})
+	}
+
+	t.Run("unknown model 404 before timeout check", func(t *testing.T) {
+		s, local := newServer()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/nope?timeout=60", nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", w.Code)
+		}
+		if got := local.unloadCalls.Load(); got != 0 {
+			t.Errorf("unloadCalls = %d, want 0", got)
 		}
 	})
 }
