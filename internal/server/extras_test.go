@@ -404,11 +404,16 @@ func TestServer_HandleAPICapture(t *testing.T) {
 }
 
 func TestServer_ParseUnloadTimeoutOverflowBound(t *testing.T) {
-	limit := strconv.FormatInt(maxUnloadTimeoutSeconds, 10)
-	got, err := parseUnloadTimeout([]string{limit}, math.MaxInt)
-	if err != nil || got <= 0 {
-		t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want a positive duration", limit, got, err)
-	}
+	t.Run("largest valid duration", func(t *testing.T) {
+		if strconv.IntSize == 32 {
+			t.Skip("the largest whole-second duration exceeds the 32-bit int range of strconv.Atoi")
+		}
+		limit := strconv.FormatInt(maxUnloadTimeoutSeconds, 10)
+		got, err := parseUnloadTimeout([]string{limit}, math.MaxInt)
+		if err != nil || got <= 0 {
+			t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want a positive duration", limit, got, err)
+		}
+	})
 	over := strconv.FormatInt(maxUnloadTimeoutSeconds+1, 10)
 	if _, err := parseUnloadTimeout([]string{over}, math.MaxInt); err == nil {
 		t.Fatalf("parseUnloadTimeout(%s) accepted a value that overflows time.Duration", over)

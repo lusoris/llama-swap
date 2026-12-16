@@ -84,7 +84,9 @@ $ curl -X POST "http://localhost:8080/api/models/unload/qwen-coder?timeout=5"
 The optional `timeout` query parameter overrides the model's `unloadTimeout`
 for one call. Specify a single whole number of seconds from 1 through the
 model's `unloadTimeout` (10 by default). Invalid values return HTTP 400
-and leave the model running.
+and leave the model running. For a model with `cmdStop`, the
+same value also bounds the stop command, so a stop command cut short (for
+example `docker stop`) may leave its container to be cleaned up later.
 
 The web UI's model list has an unload button per model that hits the same
 endpoint.
