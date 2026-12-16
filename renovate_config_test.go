@@ -835,11 +835,30 @@ func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (*
 	if count != 1 {
 		return nil, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
 	}
+	switch {
+	case hold.MatchPackageNames != nil:
+		return nil, fmt.Errorf("%s hold must omit matchPackageNames", dep)
+	case hold.MatchUpdateTypes != nil:
+		return nil, fmt.Errorf("%s hold must omit matchUpdateTypes", dep)
+	case hold.MatchDepTypes != nil:
+		return nil, fmt.Errorf("%s hold must omit matchDepTypes", dep)
+	}
 	return hold, nil
 }
 
 func matchesHoldValue(values []string, value string) bool {
-	return len(values) == 0 || slices.Contains(values, value)
+	// Assume patterns can overlap without trying to reproduce Renovate's matcher.
+	return len(values) == 0 || slices.ContainsFunc(values, func(s string) bool {
+		return s == value || strings.ContainsAny(s, "*?[{") ||
+			strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!")
+	})
+}
+
+// canOverrideRenovateHold reports whether a later rule can undo a hold:
+// only enabled true or an allowedVersions value can. enabled false only
+// narrows updates further, so it never resumes a held update.
+func canOverrideRenovateHold(rule renovatePackageRule) bool {
+	return rule.AllowedVersions != "" || (rule.Enabled != nil && *rule.Enabled)
 }
 
 // Keep holds independent of rule order. findRenovateHold verifies the singleton selectors.
@@ -849,7 +868,7 @@ func checkRenovateHoldOverlap(rules []renovatePackageRule, hold *renovatePackage
 	}
 	dep := hold.MatchDepNames[0]
 	for i, rule := range rules {
-		if &rules[i] == hold || (rule.Enabled == nil && rule.AllowedVersions == "") {
+		if &rules[i] == hold || !canOverrideRenovateHold(rule) {
 			continue
 		}
 		if matchesHoldValue(rule.MatchManagers, hold.MatchManagers[0]) &&
@@ -895,7 +914,13 @@ func runHoldOverlapCases(t *testing.T, check func([]renovatePackageRule) error, 
 	}{
 		{"global_enabled", renovatePackageRule{Enabled: new(true)}},
 		{"dep_versions", renovatePackageRule{MatchDepNames: valid.MatchDepNames, AllowedVersions: "<8"}},
-		{"package_disabled", renovatePackageRule{MatchPackageNames: []string{"other", valid.MatchDepNames[0]}, Enabled: new(false)}},
+		{"file_glob", renovatePackageRule{MatchFileNames: []string{"**/package.json"}, MatchDepNames: valid.MatchDepNames, AllowedVersions: "<8"}},
+		{"manager_wildcard", renovatePackageRule{MatchManagers: []string{"np?"}, Enabled: new(true)}},
+		{"dep_class", renovatePackageRule{MatchDepNames: []string{"[nt]pm"}, Enabled: new(true)}},
+		{"package_braces", renovatePackageRule{MatchPackageNames: []string{"{npm,typescript}"}, AllowedVersions: "<8"}},
+		{"dep_regex", renovatePackageRule{MatchDepNames: []string{"/^type/"}, AllowedVersions: "<8"}},
+		{"package_negation", renovatePackageRule{MatchPackageNames: []string{"!other"}, Enabled: new(true)}},
+		{"package_enabled", renovatePackageRule{MatchPackageNames: []string{"other", valid.MatchDepNames[0]}, Enabled: new(true)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := check([]renovatePackageRule{valid, tc.rule})
@@ -910,11 +935,35 @@ func runHoldOverlapCases(t *testing.T, check func([]renovatePackageRule) error, 
 			t.Fatal(err)
 		}
 	})
+	t.Run("pattern_disable_only", func(t *testing.T) {
+		other := renovatePackageRule{MatchPackageNames: []string{"example/**"}, Enabled: new(false)}
+		if err := check([]renovatePackageRule{valid, other}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
 	t.Helper()
 	runHoldOverlapCases(t, check, valid)
+	byPackage, byUpdate, byDepType := valid, valid, valid
+	byPackage.MatchPackageNames = []string{"unrelated"}
+	byUpdate.MatchUpdateTypes = []string{"major"}
+	byDepType.MatchDepTypes = []string{"dependencies"}
+	for _, tc := range []struct {
+		selector string
+		rule     renovatePackageRule
+	}{
+		{"matchPackageNames", byPackage},
+		{"matchUpdateTypes", byUpdate},
+		{"matchDepTypes", byDepType},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			if err := check([]renovatePackageRule{tc.rule}); err == nil || !strings.Contains(err.Error(), tc.selector) {
+				t.Errorf("got %v, want error naming %s", err, tc.selector)
+			}
+		})
+	}
 	t.Run("too_many_rules", func(t *testing.T) {
 		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
 		want := fmt.Sprintf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
