@@ -6,9 +6,11 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -396,4 +398,16 @@ func TestServer_HandleAPICapture(t *testing.T) {
 			t.Errorf("status = %d, want 400", w.Code)
 		}
 	})
+}
+
+func TestServer_ParseUnloadTimeoutOverflowBound(t *testing.T) {
+	limit := strconv.FormatInt(maxUnloadTimeoutSeconds, 10)
+	got, err := parseUnloadTimeout([]string{limit}, math.MaxInt)
+	if err != nil || got <= 0 {
+		t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want a positive duration", limit, got, err)
+	}
+	over := strconv.FormatInt(maxUnloadTimeoutSeconds+1, 10)
+	if _, err := parseUnloadTimeout([]string{over}, math.MaxInt); err == nil {
+		t.Fatalf("parseUnloadTimeout(%s) accepted a value that overflows time.Duration", over)
+	}
 }

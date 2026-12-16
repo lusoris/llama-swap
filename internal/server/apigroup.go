@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -205,6 +206,10 @@ func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK"))
 }
 
+// maxUnloadTimeoutSeconds is the largest whole-second timeout that fits in a
+// time.Duration; larger values would overflow the conversion.
+const maxUnloadTimeoutSeconds = int64(math.MaxInt64 / time.Second)
+
 // parseUnloadTimeout validates the optional "timeout" query values of the
 // model unload route. No value yields 0 (use the configured unloadTimeout);
 // otherwise exactly one base-10 integer in [1, maxSeconds] is required.
@@ -217,7 +222,7 @@ func parseUnloadTimeout(values []string, maxSeconds int) (time.Duration, error) 
 		return 0, invalid
 	}
 	n, err := strconv.Atoi(values[0])
-	if err != nil || n < 1 || n > maxSeconds {
+	if err != nil || n < 1 || n > maxSeconds || int64(n) > maxUnloadTimeoutSeconds {
 		return 0, invalid
 	}
 	return time.Duration(n) * time.Second, nil
@@ -585,10 +590,6 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnv
 	flusher.Flush()
 }
 
-// serveSSE streams messages to the client as Server-Sent Events until the
-// client disconnects or the server shuts down. setup subscribes to the events
-// the stream carries, queues any initial payload with send, and returns a
-// function that unsubscribes. name identifies the handler in drop warnings.
 func setSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -635,6 +636,10 @@ func (s *Server) sseSender(ctx context.Context, name string, sendBuffer chan mes
 		}
 }
 
+// serveSSE streams messages to the client as Server-Sent Events until the
+// client disconnects or the server shuts down. setup subscribes to the events
+// the stream carries, queues any initial payload with send, and returns a
+// function that unsubscribes. name identifies the handler in drop warnings.
 func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
 	setSSEHeaders(w)
 
