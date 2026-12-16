@@ -11,15 +11,20 @@ import (
 
 type failedSSEWriter struct {
 	*httptest.ResponseRecorder
+	writes int
 }
 
-func (*failedSSEWriter) Write([]byte) (int, error) {
+func (w *failedSSEWriter) Write([]byte) (int, error) {
+	w.writes++
 	return 0, io.ErrClosedPipe
 }
 
 func TestServer_WriteSSEMessageSkipsFlushOnWriteError(t *testing.T) {
-	w := &failedSSEWriter{httptest.NewRecorder()}
+	w := &failedSSEWriter{ResponseRecorder: httptest.NewRecorder()}
 	writeSSEMessage(w, w, messageEnvelope{Type: msgTypeActivity})
+	if w.writes != 1 {
+		t.Fatalf("writes = %d, want 1 attempt to write the frame", w.writes)
+	}
 	if w.Flushed {
 		t.Fatal("flushed SSE message after write failed")
 	}

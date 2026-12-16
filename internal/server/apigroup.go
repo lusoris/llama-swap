@@ -592,7 +592,7 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnv
 	frame = append(frame, "event:message\ndata:"...)
 	frame = append(frame, data...)
 	frame = append(frame, "\n\n"...)
-	if _, err := w.Write(frame); err != nil {
+	if _, err := w.Write(frame); err != nil { // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, Semgrep_go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- text/event-stream with nosniff, payload is json.Marshal output, no HTML
 		return
 	}
 	flusher.Flush()
