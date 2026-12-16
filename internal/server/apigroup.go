@@ -265,6 +265,72 @@ func parseActivityID(r *http.Request, param string) (int, error) {
 	return id, nil
 }
 
+func activityTimeRange(r *http.Request) (time.Time, time.Time, error) {
+	start, err := parseActivityTime(r, "start")
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	end, err := parseActivityTime(r, "end")
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	if !start.IsZero() && !end.IsZero() && start.After(end) {
+		return time.Time{}, time.Time{}, fmt.Errorf("start must be before end")
+	}
+	return start, end, nil
+}
+
+func activityIDRange(r *http.Request) (int, int, error) {
+	minID, err := parseActivityID(r, "min_id")
+	if err != nil {
+		return 0, 0, err
+	}
+	maxID, err := parseActivityID(r, "max_id")
+	if err != nil {
+		return 0, 0, err
+	}
+	if minID > 0 && maxID > 0 && minID > maxID {
+		return 0, 0, fmt.Errorf("min_id must be <= max_id")
+	}
+	return minID, maxID, nil
+}
+
+func applyActivityPaging(r *http.Request, query *store.ActivityQuery) error {
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		limit, err := parseActivityLimit(raw)
+		if err != nil {
+			return err
+		}
+		query.Limit = limit
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+		page, err := strconv.Atoi(raw)
+		if err != nil || page < 1 {
+			return fmt.Errorf("page must be >= 1")
+		}
+		query.Page = page
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("sort")); raw != "" {
+		if !store.ValidActivitySortKey(raw) {
+			return fmt.Errorf("invalid sort column")
+		}
+		query.Sort = raw
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("order")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "asc", "desc":
+			query.Order = strings.ToLower(raw)
+		default:
+			return fmt.Errorf("order must be asc or desc")
+		}
+	}
+
+	return nil
+}
+
 func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 	const defaultLimit = 25
 	query := store.ActivityQuery{
@@ -281,62 +347,17 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 		}
 	}
 
-	start, err := parseActivityTime(r, "start")
+	var err error
+	query.Start, query.End, err = activityTimeRange(r)
 	if err != nil {
 		return store.ActivityQuery{}, err
 	}
-	end, err := parseActivityTime(r, "end")
+	query.MinID, query.MaxID, err = activityIDRange(r)
 	if err != nil {
 		return store.ActivityQuery{}, err
 	}
-	if !start.IsZero() && !end.IsZero() && start.After(end) {
-		return store.ActivityQuery{}, fmt.Errorf("start must be before end")
-	}
-	query.Start, query.End = start, end
-
-	minID, err := parseActivityID(r, "min_id")
-	if err != nil {
+	if err := applyActivityPaging(r, &query); err != nil {
 		return store.ActivityQuery{}, err
-	}
-	maxID, err := parseActivityID(r, "max_id")
-	if err != nil {
-		return store.ActivityQuery{}, err
-	}
-	if minID > 0 && maxID > 0 && minID > maxID {
-		return store.ActivityQuery{}, fmt.Errorf("min_id must be <= max_id")
-	}
-	query.MinID, query.MaxID = minID, maxID
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		limit, err := parseActivityLimit(raw)
-		if err != nil {
-			return store.ActivityQuery{}, err
-		}
-		query.Limit = limit
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
-		page, err := strconv.Atoi(raw)
-		if err != nil || page < 1 {
-			return store.ActivityQuery{}, fmt.Errorf("page must be >= 1")
-		}
-		query.Page = page
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("sort")); raw != "" {
-		if !store.ValidActivitySortKey(raw) {
-			return store.ActivityQuery{}, fmt.Errorf("invalid sort column")
-		}
-		query.Sort = raw
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("order")); raw != "" {
-		switch strings.ToLower(raw) {
-		case "asc", "desc":
-			query.Order = strings.ToLower(raw)
-		default:
-			return store.ActivityQuery{}, fmt.Errorf("order must be asc or desc")
-		}
 	}
 
 	return query, nil
@@ -526,17 +547,67 @@ type messageEnvelope struct {
 	Data string      `json:"data"`
 }
 
+func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnvelope) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(w, "event:message\ndata:%s\n\n", data)
+	flusher.Flush()
+}
+
 // serveSSE streams messages to the client as Server-Sent Events until the
 // client disconnects or the server shuts down. setup subscribes to the events
 // the stream carries, queues any initial payload with send, and returns a
 // function that unsubscribes. name identifies the handler in drop warnings.
-func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
+func setSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// prevent nginx from buffering SSE
 	w.Header().Set("X-Accel-Buffering", "no")
+}
+
+func (s *Server) sseSender(ctx context.Context, name string, sendBuffer chan messageEnvelope) (send func(messageEnvelope), flush func()) {
+	// Dropped messages are counted and reported at most once per interval.
+	// Logging every drop floods the logs because each warning becomes a log
+	// event that may be sent over this same buffer, which drops again.
+	dropped := newSuppressionCounter(sendDropReportInterval)
+	cancelled := newSuppressionCounter(sendDropReportInterval)
+	reportDropped := func(n int) {
+		s.logs.ProxyLogs.Warnf("%s sendBuffer full, %d messages suppressed", name, n)
+	}
+	reportCancelled := func(n int) {
+		s.logs.ProxyLogs.Warnf("%s send suppressed due to context done, %d messages suppressed", name, n)
+	}
+
+	return func(msg messageEnvelope) {
+			select {
+			case sendBuffer <- msg:
+			case <-ctx.Done():
+				if n, ok := cancelled.Add(); ok {
+					reportCancelled(n)
+				}
+			default:
+				if n, ok := dropped.Add(); ok {
+					reportDropped(n)
+				}
+			}
+		}, func() {
+			// runs after setup's subscriptions are removed so any remaining counts
+			// are reported before the connection goes away
+			if n, ok := dropped.Flush(); ok {
+				reportDropped(n)
+			}
+			if n, ok := cancelled.Flush(); ok {
+				reportCancelled(n)
+			}
+		}
+}
+
+func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
+	setSSEHeaders(w)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -550,57 +621,20 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Dropped messages are counted and reported at most once per interval.
-	// Logging every drop floods the logs because each warning becomes a log
-	// event that may be sent over this same buffer, which drops again.
-	dropped := newSuppressionCounter(sendDropReportInterval)
-	cancelled := newSuppressionCounter(sendDropReportInterval)
-	reportDropped := func(n int) {
-		s.logs.ProxyLogs.Warnf("%s sendBuffer full, %d messages suppressed", name, n)
-	}
-	reportCancelled := func(n int) {
-		s.logs.ProxyLogs.Warnf("%s send suppressed due to context done, %d messages suppressed", name, n)
-	}
+	send, flush := s.sseSender(ctx, name, sendBuffer)
 	// runs after setup's subscriptions are removed so any remaining counts
 	// are reported before the connection goes away
-	defer func() {
-		if n, ok := dropped.Flush(); ok {
-			reportDropped(n)
-		}
-		if n, ok := cancelled.Flush(); ok {
-			reportCancelled(n)
-		}
-	}()
-
-	send := func(msg messageEnvelope) {
-		select {
-		case sendBuffer <- msg:
-		case <-ctx.Done():
-			if n, ok := cancelled.Add(); ok {
-				reportCancelled(n)
-			}
-		default:
-			if n, ok := dropped.Add(); ok {
-				reportDropped(n)
-			}
-		}
-	}
+	defer flush()
 
 	defer setup(send)()
 
-	for {
+	for ctx.Err() == nil {
 		select {
-		case <-r.Context().Done():
-			return
+		case <-ctx.Done():
 		case <-s.shutdownCtx.Done():
 			return
 		case msg := <-sendBuffer:
-			data, err := json.Marshal(msg)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "event:message\ndata:%s\n\n", data)
-			flusher.Flush()
+			writeSSEMessage(w, flusher, msg)
 		}
 	}
 }
