@@ -586,7 +586,13 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnv
 	if err != nil {
 		return
 	}
-	if _, err := fmt.Fprintf(w, "event:message\ndata:%s\n\n", data); err != nil {
+	// Build the frame as bytes: data is JSON from json.Marshal and the stream
+	// is text/event-stream with nosniff, so no HTML formatting is involved.
+	frame := make([]byte, 0, len(data)+len("event:message\ndata:\n\n"))
+	frame = append(frame, "event:message\ndata:"...)
+	frame = append(frame, data...)
+	frame = append(frame, "\n\n"...)
+	if _, err := w.Write(frame); err != nil {
 		return
 	}
 	flusher.Flush()
