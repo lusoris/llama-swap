@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -79,5 +80,37 @@ func TestServer_SSEReturnsOnContextCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not return")
+	}
+}
+
+// noFlushWriter hides the recorder's Flush method so the handler sees a
+// writer that cannot stream.
+type noFlushWriter struct {
+	rec *httptest.ResponseRecorder
+}
+
+func (w noFlushWriter) Header() http.Header         { return w.rec.Header() }
+func (w noFlushWriter) Write(b []byte) (int, error) { return w.rec.Write(b) }
+func (w noFlushWriter) WriteHeader(code int)        { w.rec.WriteHeader(code) }
+
+func TestServer_SSEWithoutFlusherSendsPlainError(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	rec := httptest.NewRecorder()
+	// Call serveSSE directly: ServeHTTP's middleware wraps the writer in one
+	// that flushes. The deadline bounds the stream if the check is missed.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events", nil)
+	s.serveSSE(noFlushWriter{rec}, req, "test", func(func(messageEnvelope)) func() { return func() {} })
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	// SendResponse sets its own Content-Type; the stream-only headers must
+	// not ride along on the error.
+	for _, h := range []string{"X-Accel-Buffering", "Connection", "Cache-Control"} {
+		if v := rec.Header().Get(h); v != "" {
+			t.Errorf("%s = %q on the error response, want unset", h, v)
+		}
 	}
 }

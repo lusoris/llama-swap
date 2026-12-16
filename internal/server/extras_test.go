@@ -410,8 +410,9 @@ func TestServer_ParseUnloadTimeoutOverflowBound(t *testing.T) {
 		}
 		limit := strconv.FormatInt(maxUnloadTimeoutSeconds, 10)
 		got, err := parseUnloadTimeout([]string{limit}, math.MaxInt)
-		if err != nil || got <= 0 {
-			t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want a positive duration", limit, got, err)
+		want := time.Duration(maxUnloadTimeoutSeconds) * time.Second
+		if err != nil || got != want {
+			t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want %v", limit, got, err, want)
 		}
 	})
 	over := strconv.FormatInt(maxUnloadTimeoutSeconds+1, 10)

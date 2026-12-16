@@ -649,13 +649,12 @@ func (s *Server) sseSender(ctx context.Context, name string, sendBuffer chan mes
 // the stream carries, queues any initial payload with send, and returns a
 // function that unsubscribes. name identifies the handler in drop warnings.
 func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
-	setSSEHeaders(w)
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	setSSEHeaders(w)
 
 	// internal/event already has a 50K event buffer
 	// a 1K message buffer should be enough, watch the logs for the warning that the sendBuffer is full
