@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -189,7 +190,12 @@ func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 		return
 	}
-	timeout, err := parseUnloadTimeout(r.URL.Query()["timeout"], modelCfg.UnloadTimeout)
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid query")
+		return
+	}
+	timeout, err := parseUnloadTimeout(query["timeout"], modelCfg.UnloadTimeout)
 	if err != nil {
 		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
 		return

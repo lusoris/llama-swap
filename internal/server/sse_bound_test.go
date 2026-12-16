@@ -1,22 +1,37 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
 )
 
-// TestServer_SSEReturnsOnContextCancel proves the bounded loop: cancel the
-// request context shortly after the handler starts and confirm the handler is
-// guaranteed to return (no infinite loop). Run without the fix to verify the
-// bound is necessary.
+type sseFrameRecorder struct {
+	*httptest.ResponseRecorder
+	firstFrame chan struct{}
+}
+
+func (w *sseFrameRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	if bytes.HasSuffix(w.Body.Bytes(), []byte("\n\n")) {
+		select {
+		case w.firstFrame <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// TestServer_SSEReturnsOnContextCancel checks that an active SSE handler
+// returns after the request context is cancelled.
 func TestServer_SSEReturnsOnContextCancel(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	req := httptest.NewRequest("GET", "/api/events", nil).WithContext(ctx)
-	w := httptest.NewRecorder()
+	w := &sseFrameRecorder{httptest.NewRecorder(), make(chan struct{}, 1)}
 
 	done := make(chan struct{})
 	go func() {
@@ -24,8 +39,12 @@ func TestServer_SSEReturnsOnContextCancel(t *testing.T) {
 		close(done)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
-	cancel()
+	select {
+	case <-w.firstFrame:
+		cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not flush the first SSE frame")
+	}
 
 	select {
 	case <-done:

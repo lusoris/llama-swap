@@ -319,33 +319,7 @@ func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
 		})
 	}
 
-	rejected := []struct {
-		name  string
-		query string
-	}{
-		{"above bound", "?timeout=601"},
-		{"zero", "?timeout=0"},
-		{"negative", "?timeout=-5"},
-		{"non-integer", "?timeout=abc"},
-		{"empty value", "?timeout="},
-		{"duplicated", "?timeout=60&timeout=70"},
-	}
-	for _, tc := range rejected {
-		t.Run(tc.name, func(t *testing.T) {
-			s, local := newServer()
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
-			if w.Code != http.StatusBadRequest {
-				t.Errorf("status = %d, want 400", w.Code)
-			}
-			if !strings.Contains(w.Body.String(), "1 to 600") {
-				t.Errorf("body = %q, want it to name the range 1 to 600", w.Body.String())
-			}
-			if got := local.unloadCalls.Load(); got != 0 {
-				t.Errorf("unloadCalls = %d, want 0", got)
-			}
-		})
-	}
+	checkRejectedUnloadTimeouts(t, newServer)
 
 	t.Run("unknown model 404 before timeout check", func(t *testing.T) {
 		s, local := newServer()
@@ -358,6 +332,37 @@ func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
 			t.Errorf("unloadCalls = %d, want 0", got)
 		}
 	})
+}
+
+func checkRejectedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubRouter)) {
+	rejected := []struct {
+		name, query, wantBody string
+	}{
+		{"above bound", "?timeout=601", "1 to 600"},
+		{"zero", "?timeout=0", "1 to 600"},
+		{"negative", "?timeout=-5", "1 to 600"},
+		{"non-integer", "?timeout=abc", "1 to 600"},
+		{"empty value", "?timeout=", "1 to 600"},
+		{"duplicated", "?timeout=60&timeout=70", "1 to 600"},
+		{"malformed timeout %ZZ", "?timeout=%ZZ", "invalid query"},
+		{"malformed pair %ZZ", "?timeout=5&%ZZ", "invalid query"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			s, local := newServer()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", w.Code)
+			}
+			if !strings.Contains(w.Body.String(), tc.wantBody) {
+				t.Errorf("body = %q, want it to contain %q", w.Body.String(), tc.wantBody)
+			}
+			if got := local.unloadCalls.Load(); got != 0 {
+				t.Errorf("unloadCalls = %d, want 0", got)
+			}
+		})
+	}
 }
 
 func TestServer_HandleAPICapture(t *testing.T) {

@@ -78,13 +78,13 @@ models:
 $ curl http://localhost:8080/unload                        # everything
 $ curl -X POST http://localhost:8080/api/models/unload      # everything
 $ curl -X POST http://localhost:8080/api/models/unload/qwen-coder
-$ curl -X POST "http://localhost:8080/api/models/unload/qwen-coder?timeout=60"
+$ curl -X POST "http://localhost:8080/api/models/unload/qwen-coder?timeout=5"
 ```
 
-The optional `timeout` query parameter (whole seconds) overrides the model's
-`unloadTimeout` for that one call, so a hung shutdown is killed sooner; it must
-be from 1 up to the model's `unloadTimeout`, otherwise the route answers
-HTTP 400 and unloads nothing.
+The optional `timeout` query parameter overrides the model's `unloadTimeout`
+for one call. Specify a single whole number of seconds from 1 through the
+model's `unloadTimeout` (10 by default). Invalid values return HTTP 400
+and leave the model running.
 
 The web UI's model list has an unload button per model that hits the same
 endpoint.
