@@ -965,13 +965,21 @@ func isPraetorEngineRule(rule renovatePackageRule) bool {
 			return false
 		}
 	}
+	if len(rule.MatchPackageNames) > maxHoldRuleKeys {
+		return false
+	}
 	for _, name := range rule.MatchPackageNames {
-		if !strings.Contains(name, "/praetor") {
+		if !praetorEnginePackage.MatchString(name) {
 			return false
 		}
 	}
 	return true
 }
+
+// praetorEnginePackage matches the engine's module and repository names as
+// praetorctl adopt writes them: an optional github.com/ host, a known owner,
+// praetor, and either nothing, the /** subtree or one /cmd/<name> binary.
+var praetorEnginePackage = regexp.MustCompile(`^(github\.com/)?(cordanaLLM|tekmora)/praetor(/\*\*|/cmd/[a-z]+)?$`)
 
 func ruleSelectorSignature(rule renovatePackageRule) (string, error) {
 	if len(rule.raw) > maxHoldRuleKeys {
@@ -1173,6 +1181,9 @@ func TestRenovate_UnreviewedDisablingRule(t *testing.T) {
 		{"typescript_off", renovatePackageRule{MatchFileNames: []string{"ui/package.json"}, MatchDepNames: []string{"typescript"}, Enabled: new(false)}},
 		{"pattern_off", renovatePackageRule{MatchPackageNames: []string{"*"}, Enabled: new(false)}},
 		{"praetor_plus_other", renovatePackageRule{MatchPackageNames: []string{"cordanaLLM/praetor", "typescript"}, Enabled: new(false)}},
+		{"praetor_regex", renovatePackageRule{MatchPackageNames: []string{"/praetor|^typescript$/"}, Enabled: new(false)}},
+		{"praetor_glob", renovatePackageRule{MatchPackageNames: []string{"cordanaLLM/praetor*"}, Enabled: new(false)}},
+		{"too_many_names", renovatePackageRule{MatchPackageNames: slices.Repeat([]string{"cordanaLLM/praetor"}, maxHoldRuleKeys+1), Enabled: new(false)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := checkUITypescriptSkips70(slices.Insert(slices.Clone(rules), 0, tc.rule))
