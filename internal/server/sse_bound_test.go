@@ -58,10 +58,17 @@ func TestServer_SSEReturnsOnContextCancel(t *testing.T) {
 
 	select {
 	case <-w.firstFrame:
-		cancel()
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not flush the first SSE frame")
 	}
+	// The stream must still be open after its first frame; only the
+	// cancellation below may end it.
+	select {
+	case <-done:
+		t.Fatal("handler returned before the request context was cancelled")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
 
 	select {
 	case <-done:
