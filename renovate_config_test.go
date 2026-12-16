@@ -818,24 +818,48 @@ func TestRenovate_SemgrepWorkflowPythonHeldBelow315(t *testing.T) {
 	})
 }
 
-func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (renovatePackageRule, error) {
+func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (*renovatePackageRule, error) {
 	if err := checkRenovateRuleCount(rules); err != nil {
-		return renovatePackageRule{}, err
+		return nil, err
 	}
-	var hold renovatePackageRule
+	var hold *renovatePackageRule
 	count := 0
-	for _, rule := range rules {
+	for i, rule := range rules {
 		if slices.Equal(rule.MatchManagers, []string{manager}) &&
 			slices.Equal(rule.MatchFileNames, []string{file}) &&
 			slices.Equal(rule.MatchDepNames, []string{dep}) {
-			hold = rule
+			hold = &rules[i]
 			count++
 		}
 	}
 	if count != 1 {
-		return renovatePackageRule{}, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
+		return nil, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
 	}
 	return hold, nil
+}
+
+func matchesHoldValue(values []string, value string) bool {
+	return len(values) == 0 || slices.Contains(values, value)
+}
+
+// Keep holds independent of rule order. findRenovateHold verifies the singleton selectors.
+func checkRenovateHoldOverlap(rules []renovatePackageRule, hold *renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
+	dep := hold.MatchDepNames[0]
+	for i, rule := range rules {
+		if &rules[i] == hold || (rule.Enabled == nil && rule.AllowedVersions == "") {
+			continue
+		}
+		if matchesHoldValue(rule.MatchManagers, hold.MatchManagers[0]) &&
+			matchesHoldValue(rule.MatchFileNames, hold.MatchFileNames[0]) &&
+			matchesHoldValue(rule.MatchDepNames, dep) &&
+			matchesHoldValue(rule.MatchPackageNames, dep) {
+			return fmt.Errorf("packageRules[%d] sets enabled or allowedVersions and overlaps the %s hold", i, dep)
+		}
+	}
+	return nil
 }
 
 func checkRenovateConfigNpmHoldNotBumped(rules []renovatePackageRule) error {
@@ -846,7 +870,7 @@ func checkRenovateConfigNpmHoldNotBumped(rules []renovatePackageRule) error {
 	if rule.Enabled == nil || *rule.Enabled {
 		return fmt.Errorf("npm constraint updates in renovate.json must have enabled=false")
 	}
-	return nil
+	return checkRenovateHoldOverlap(rules, rule)
 }
 
 func checkUITypescriptSkips70(rules []renovatePackageRule) error {
@@ -860,11 +884,37 @@ func checkUITypescriptSkips70(rules []renovatePackageRule) error {
 	if rule.Enabled != nil && !*rule.Enabled {
 		return fmt.Errorf("UI TypeScript updates must remain enabled outside 7.0.x")
 	}
-	return nil
+	return checkRenovateHoldOverlap(rules, rule)
+}
+
+func runHoldOverlapCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
+	for _, tc := range []struct {
+		name string
+		rule renovatePackageRule
+	}{
+		{"global_enabled", renovatePackageRule{Enabled: new(true)}},
+		{"dep_versions", renovatePackageRule{MatchDepNames: valid.MatchDepNames, AllowedVersions: "<8"}},
+		{"package_disabled", renovatePackageRule{MatchPackageNames: []string{"other", valid.MatchDepNames[0]}, Enabled: new(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := check([]renovatePackageRule{valid, tc.rule})
+			if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
+				t.Errorf("got %v, want overlap at packageRules[1]", err)
+			}
+		})
+	}
+	t.Run("unrelated_versions", func(t *testing.T) {
+		other := renovatePackageRule{MatchDepNames: []string{"other"}, AllowedVersions: "<8"}
+		if err := check([]renovatePackageRule{valid, other}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
 	t.Helper()
+	runHoldOverlapCases(t, check, valid)
 	t.Run("too_many_rules", func(t *testing.T) {
 		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
 		want := fmt.Sprintf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
