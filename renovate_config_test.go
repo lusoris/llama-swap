@@ -40,6 +40,21 @@ type renovatePackageRule struct {
 	Constraints       map[string]string `json:"constraints"`
 	AllowedVersions   string            `json:"allowedVersions"`
 	Enabled           *bool             `json:"enabled"`
+	raw               map[string]json.RawMessage
+}
+
+// Preserve keys that the typed rule does not model, including future selectors.
+func (rule *renovatePackageRule) UnmarshalJSON(data []byte) error {
+	type plainRule renovatePackageRule
+	var decoded plainRule
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode Renovate package rule: %w", err)
+	}
+	if err := json.Unmarshal(data, &decoded.raw); err != nil {
+		return fmt.Errorf("decode Renovate package rule keys: %w", err)
+	}
+	*rule = renovatePackageRule(decoded)
+	return nil
 }
 
 func checkRenovateRuleCount(rules []renovatePackageRule) error {
@@ -835,13 +850,12 @@ func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (*
 	if count != 1 {
 		return nil, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
 	}
-	switch {
-	case hold.MatchPackageNames != nil:
-		return nil, fmt.Errorf("%s hold must omit matchPackageNames", dep)
-	case hold.MatchUpdateTypes != nil:
-		return nil, fmt.Errorf("%s hold must omit matchUpdateTypes", dep)
-	case hold.MatchDepTypes != nil:
-		return nil, fmt.Errorf("%s hold must omit matchDepTypes", dep)
+	for key := range hold.raw {
+		switch key {
+		case "description", "matchManagers", "matchFileNames", "matchDepNames", "enabled", "allowedVersions":
+		default:
+			return nil, fmt.Errorf("%s hold must omit %s", dep, key)
+		}
 	}
 	return hold, nil
 }
@@ -849,7 +863,7 @@ func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (*
 func matchesHoldValue(values []string, value string) bool {
 	// Assume patterns can overlap without trying to reproduce Renovate's matcher.
 	return len(values) == 0 || slices.ContainsFunc(values, func(s string) bool {
-		return s == value || strings.ContainsAny(s, "*?[{") ||
+		return strings.EqualFold(s, value) || strings.ContainsAny(s, "*?[{") ||
 			strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!")
 	})
 }
@@ -943,27 +957,51 @@ func runHoldOverlapCases(t *testing.T, check func([]renovatePackageRule) error, 
 	})
 }
 
-func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+func decodeHoldWithSelector(t *testing.T, valid renovatePackageRule, selector, value string) renovatePackageRule {
 	t.Helper()
-	runHoldOverlapCases(t, check, valid)
-	byPackage, byUpdate, byDepType := valid, valid, valid
-	byPackage.MatchPackageNames = []string{"unrelated"}
-	byUpdate.MatchUpdateTypes = []string{"major"}
-	byDepType.MatchDepTypes = []string{"dependencies"}
+	data, err := json.Marshal(map[string]any{
+		"matchManagers":   valid.MatchManagers,
+		"matchFileNames":  valid.MatchFileNames,
+		"matchDepNames":   valid.MatchDepNames,
+		"enabled":         valid.Enabled,
+		"allowedVersions": valid.AllowedVersions,
+		selector:          []string{value},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule renovatePackageRule
+	if err := json.Unmarshal(data, &rule); err != nil {
+		t.Fatal(err)
+	}
+	return rule
+}
+
+func runHoldSelectorCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
 	for _, tc := range []struct {
 		selector string
-		rule     renovatePackageRule
+		value    string
 	}{
-		{"matchPackageNames", byPackage},
-		{"matchUpdateTypes", byUpdate},
-		{"matchDepTypes", byDepType},
+		{"matchPackageNames", "unrelated"},
+		{"matchUpdateTypes", "major"},
+		{"matchDepTypes", "dependencies"},
+		{"matchDatasources", "docker"},
+		{"matchFoo", "x"},
 	} {
 		t.Run(tc.selector, func(t *testing.T) {
-			if err := check([]renovatePackageRule{tc.rule}); err == nil || !strings.Contains(err.Error(), tc.selector) {
+			rule := decodeHoldWithSelector(t, valid, tc.selector, tc.value)
+			if err := check([]renovatePackageRule{rule}); err == nil || !strings.Contains(err.Error(), tc.selector) {
 				t.Errorf("got %v, want error naming %s", err, tc.selector)
 			}
 		})
 	}
+}
+
+func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
+	runHoldOverlapCases(t, check, valid)
+	runHoldSelectorCases(t, check, valid)
 	t.Run("too_many_rules", func(t *testing.T) {
 		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
 		want := fmt.Sprintf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
@@ -1036,6 +1074,13 @@ func TestRenovate_UITypescriptSkips70(t *testing.T) {
 			AllowedVersions: `!/^7\.0\./`,
 		}
 		runHoldNegativeCases(t, checkUITypescriptSkips70, rule)
+		t.Run("mixed_case_package", func(t *testing.T) {
+			later := renovatePackageRule{MatchPackageNames: []string{"TypeScript"}, AllowedVersions: "<8"}
+			err := checkUITypescriptSkips70([]renovatePackageRule{rule, later})
+			if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
+				t.Errorf("got %v, want overlap at packageRules[1]", err)
+			}
+		})
 		disabled := rule
 		disabled.Enabled = new(false)
 		if err := checkUITypescriptSkips70([]renovatePackageRule{disabled}); err == nil {
