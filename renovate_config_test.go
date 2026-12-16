@@ -786,3 +786,119 @@ func TestRenovate_SemgrepWorkflowPythonHeldBelow315(t *testing.T) {
 		testWorkflowPythonVersionBelow315(t)
 	})
 }
+
+func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (renovatePackageRule, error) {
+	var hold renovatePackageRule
+	count := 0
+	for _, rule := range rules {
+		if slices.Equal(rule.MatchManagers, []string{manager}) &&
+			slices.Equal(rule.MatchFileNames, []string{file}) &&
+			slices.Equal(rule.MatchDepNames, []string{dep}) {
+			hold = rule
+			count++
+		}
+	}
+	if count != 1 {
+		return renovatePackageRule{}, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
+	}
+	return hold, nil
+}
+
+func checkRenovateConfigNpmHoldNotBumped(rules []renovatePackageRule) error {
+	rule, err := findRenovateHold(rules, "renovate-config", "renovate.json", "npm")
+	if err != nil {
+		return err
+	}
+	if rule.Enabled == nil || *rule.Enabled {
+		return fmt.Errorf("npm constraint updates in renovate.json must have enabled=false")
+	}
+	return nil
+}
+
+func checkUITypescriptSkips70(rules []renovatePackageRule) error {
+	rule, err := findRenovateHold(rules, "npm", "ui/package.json", "typescript")
+	if err != nil {
+		return err
+	}
+	if rule.AllowedVersions != `!/^7\.0\./` {
+		return fmt.Errorf("UI TypeScript allowedVersions = %q, want to exclude only 7.0.x", rule.AllowedVersions)
+	}
+	if rule.Enabled != nil && !*rule.Enabled {
+		return fmt.Errorf("UI TypeScript updates must remain enabled outside 7.0.x")
+	}
+	return nil
+}
+
+func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
+	wrongManager, wrongFile, wrongDep := valid, valid, valid
+	wrongManager.MatchManagers = []string{"pip"}
+	wrongFile.MatchFileNames = []string{"other.json"}
+	wrongDep.MatchDepNames = []string{"other"}
+	cases := []struct {
+		name  string
+		rules []renovatePackageRule
+	}{
+		{"no_rule", nil},
+		{"wrong_manager", []renovatePackageRule{wrongManager}},
+		{"wrong_file", []renovatePackageRule{wrongFile}},
+		{"wrong_dep", []renovatePackageRule{wrongDep}},
+		{"duplicate_rule", []renovatePackageRule{valid, valid}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := check(tc.rules); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestRenovate_RenovateConfigNpmHoldNotBumped(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	if err := checkRenovateConfigNpmHoldNotBumped(cfg.PackageRules); err != nil {
+		t.Fatalf("renovate.json: %v", err)
+	}
+	t.Run("NegativeCases", func(t *testing.T) {
+		rule := renovatePackageRule{
+			MatchManagers:  []string{"renovate-config"},
+			MatchFileNames: []string{"renovate.json"},
+			MatchDepNames:  []string{"npm"},
+			Enabled:        new(false),
+		}
+		runHoldNegativeCases(t, checkRenovateConfigNpmHoldNotBumped, rule)
+		for _, enabled := range []*bool{new(true), nil} {
+			rule.Enabled = enabled
+			if err := checkRenovateConfigNpmHoldNotBumped([]renovatePackageRule{rule}); err == nil {
+				t.Error("accepted enabled or missing npm hold flag")
+			}
+		}
+	})
+}
+
+func TestRenovate_UITypescriptSkips70(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	if err := checkUITypescriptSkips70(cfg.PackageRules); err != nil {
+		t.Fatalf("renovate.json: %v", err)
+	}
+	t.Run("NegativeCases", func(t *testing.T) {
+		rule := renovatePackageRule{
+			MatchManagers:   []string{"npm"},
+			MatchFileNames:  []string{"ui/package.json"},
+			MatchDepNames:   []string{"typescript"},
+			AllowedVersions: `!/^7\.0\./`,
+		}
+		runHoldNegativeCases(t, checkUITypescriptSkips70, rule)
+		disabled := rule
+		disabled.Enabled = new(false)
+		if err := checkUITypescriptSkips70([]renovatePackageRule{disabled}); err == nil {
+			t.Error("accepted disabled TypeScript updates")
+		}
+		for _, versions := range []string{"<8", "<7", ""} {
+			rule.AllowedVersions = versions
+			if err := checkUITypescriptSkips70([]renovatePackageRule{rule}); err == nil {
+				t.Errorf("accepted allowedVersions %q", versions)
+			}
+		}
+	})
+}
