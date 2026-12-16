@@ -369,8 +369,13 @@ func TestProcessCommand_CmdStopHonorsPerCallTimeout(t *testing.T) {
 		t.Fatal("Stop exceeded the per-call timeout and margin")
 	}
 
-	pid := readPIDFile(dir, "stop.pid")
-	if pid <= 1 {
+	// Stop does not join the stop-command goroutine, so its PID file may
+	// appear after Stop returns; poll for it within the same deadline.
+	var pid int
+	if !waitFor(time.Until(deadline), func() bool {
+		pid = readPIDFile(dir, "stop.pid")
+		return pid > 1
+	}) {
 		t.Fatal("CmdStop did not record a valid PID")
 	}
 	if !waitFor(time.Until(deadline), func() bool {
