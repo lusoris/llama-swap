@@ -64,32 +64,6 @@
       }
     },
     {
-      "description": "Keep the npm constraint in place for npm/cli issue 9800. Lift this hold manually when a released npm 12 includes npm/cli PR 9818.",
-      "matchManagers": [
-        "renovate-config"
-      ],
-      "matchFileNames": [
-        "renovate.json"
-      ],
-      "matchDepNames": [
-        "npm"
-      ],
-      "enabled": false
-    },
-    {
-      "description": "Skip TypeScript 7.0.x in the UI because svelte-check requires ^7.1.0 for TypeScript 7.",
-      "matchManagers": [
-        "npm"
-      ],
-      "matchFileNames": [
-        "ui/package.json"
-      ],
-      "matchDepNames": [
-        "typescript"
-      ],
-      "allowedVersions": "!/^7\\.0\\./"
-    },
-    {
       "description": "semgrep publishes support up to Python 3.14 and semgrep-core crashes on 3.15; hold the semgrep workflow's Python below 3.15 until a semgrep release lists 3.15",
       "matchManagers": [
         "github-actions"
@@ -114,6 +88,32 @@
         "golang"
       ],
       "rangeStrategy": "bump"
+    },
+    {
+      "description": "Keep the npm constraint in place for npm/cli issue 9800. Lift this hold manually when a released npm 12 includes npm/cli PR 9818. Keep this rule last in packageRules.",
+      "matchManagers": [
+        "renovate-config"
+      ],
+      "matchFileNames": [
+        "renovate.json"
+      ],
+      "matchDepNames": [
+        "npm"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Skip TypeScript 7.0.x in the UI because svelte-check requires ^7.1.0 for TypeScript 7. Keep this rule last in packageRules.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "ui/package.json"
+      ],
+      "matchDepNames": [
+        "typescript"
+      ],
+      "allowedVersions": "!/^7\\.0\\./"
     }
   ]
 }

@@ -833,128 +833,123 @@ func TestRenovate_SemgrepWorkflowPythonHeldBelow315(t *testing.T) {
 	})
 }
 
-func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (*renovatePackageRule, error) {
+func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (int, error) {
 	if err := checkRenovateRuleCount(rules); err != nil {
-		return nil, err
+		return -1, err
 	}
-	var hold *renovatePackageRule
+	hold := -1
 	count := 0
 	for i, rule := range rules {
 		if slices.Equal(rule.MatchManagers, []string{manager}) &&
 			slices.Equal(rule.MatchFileNames, []string{file}) &&
 			slices.Equal(rule.MatchDepNames, []string{dep}) {
-			hold = &rules[i]
+			hold = i
 			count++
 		}
 	}
 	if count != 1 {
-		return nil, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
+		return -1, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
 	}
-	for key := range hold.raw {
+	for key := range rules[hold].raw {
 		switch key {
 		case "description", "matchManagers", "matchFileNames", "matchDepNames", "enabled", "allowedVersions":
 		default:
-			return nil, fmt.Errorf("%s hold must omit %s", dep, key)
+			return -1, fmt.Errorf("%s hold must omit %s", dep, key)
 		}
 	}
 	return hold, nil
 }
 
-func matchesHoldValue(values []string, value string) bool {
-	// Assume patterns can overlap without trying to reproduce Renovate's matcher.
-	return len(values) == 0 || slices.ContainsFunc(values, func(s string) bool {
-		return strings.EqualFold(s, value) || strings.ContainsAny(s, "*?[{") ||
-			strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!")
-	})
+func findNpmHold(rules []renovatePackageRule) (int, error) {
+	return findRenovateHold(rules, "renovate-config", "renovate.json", "npm")
 }
 
-// canOverrideRenovateHold reports whether a later rule can undo a hold:
-// only enabled true or an allowedVersions value can. enabled false only
-// narrows updates further, so it never resumes a held update.
-func canOverrideRenovateHold(rule renovatePackageRule) bool {
-	return rule.AllowedVersions != "" || (rule.Enabled != nil && *rule.Enabled)
+func findTypescriptHold(rules []renovatePackageRule) (int, error) {
+	return findRenovateHold(rules, "npm", "ui/package.json", "typescript")
 }
 
-// Keep holds independent of rule order. findRenovateHold verifies the singleton selectors.
-func checkRenovateHoldOverlap(rules []renovatePackageRule, hold *renovatePackageRule) error {
-	if err := checkRenovateRuleCount(rules); err != nil {
-		return err
+// Later matching rules can override earlier settings. Only the other exact hold may follow.
+// https://docs.renovatebot.com/configuration-options/#packagerules
+func checkRenovateHoldOrder(rules []renovatePackageRule, hold int, findOther func([]renovatePackageRule) (int, error)) error {
+	next := hold + 1
+	if next == len(rules) {
+		return nil
 	}
-	dep := hold.MatchDepNames[0]
-	for i, rule := range rules {
-		if &rules[i] == hold || !canOverrideRenovateHold(rule) {
-			continue
-		}
-		if matchesHoldValue(rule.MatchManagers, hold.MatchManagers[0]) &&
-			matchesHoldValue(rule.MatchFileNames, hold.MatchFileNames[0]) &&
-			matchesHoldValue(rule.MatchDepNames, dep) &&
-			matchesHoldValue(rule.MatchPackageNames, dep) {
-			return fmt.Errorf("packageRules[%d] sets enabled or allowedVersions and overlaps the %s hold", i, dep)
-		}
+	other, err := findOther(rules)
+	if err != nil {
+		return fmt.Errorf("packageRules[%d] follows hold at index %d: %w", next, hold, err)
+	}
+	if next == other {
+		next++
+	}
+	if next < len(rules) {
+		return fmt.Errorf("packageRules[%d] is not a hold and follows hold at index %d", next, hold)
 	}
 	return nil
 }
 
 func checkRenovateConfigNpmHoldNotBumped(rules []renovatePackageRule) error {
-	rule, err := findRenovateHold(rules, "renovate-config", "renovate.json", "npm")
+	idx, err := findNpmHold(rules)
 	if err != nil {
 		return err
 	}
+	rule := rules[idx]
 	if rule.Enabled == nil || *rule.Enabled {
 		return fmt.Errorf("npm constraint updates in renovate.json must have enabled=false")
 	}
-	return checkRenovateHoldOverlap(rules, rule)
+	return checkRenovateHoldOrder(rules, idx, findTypescriptHold)
 }
 
 func checkUITypescriptSkips70(rules []renovatePackageRule) error {
-	rule, err := findRenovateHold(rules, "npm", "ui/package.json", "typescript")
+	idx, err := findTypescriptHold(rules)
 	if err != nil {
 		return err
 	}
+	rule := rules[idx]
 	if rule.AllowedVersions != `!/^7\.0\./` {
 		return fmt.Errorf("UI TypeScript allowedVersions = %q, want to exclude only 7.0.x", rule.AllowedVersions)
 	}
 	if rule.Enabled != nil && !*rule.Enabled {
 		return fmt.Errorf("UI TypeScript updates must remain enabled outside 7.0.x")
 	}
-	return checkRenovateHoldOverlap(rules, rule)
+	return checkRenovateHoldOrder(rules, idx, findNpmHold)
 }
 
-func runHoldOverlapCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+func runHoldOrderCases(t *testing.T, check func([]renovatePackageRule) error, rules []renovatePackageRule) {
 	t.Helper()
-	for _, tc := range []struct {
-		name string
-		rule renovatePackageRule
-	}{
-		{"global_enabled", renovatePackageRule{Enabled: new(true)}},
-		{"dep_versions", renovatePackageRule{MatchDepNames: valid.MatchDepNames, AllowedVersions: "<8"}},
-		{"file_glob", renovatePackageRule{MatchFileNames: []string{"**/package.json"}, MatchDepNames: valid.MatchDepNames, AllowedVersions: "<8"}},
-		{"manager_wildcard", renovatePackageRule{MatchManagers: []string{"np?"}, Enabled: new(true)}},
-		{"dep_class", renovatePackageRule{MatchDepNames: []string{"[nt]pm"}, Enabled: new(true)}},
-		{"package_braces", renovatePackageRule{MatchPackageNames: []string{"{npm,typescript}"}, AllowedVersions: "<8"}},
-		{"dep_regex", renovatePackageRule{MatchDepNames: []string{"/^type/"}, AllowedVersions: "<8"}},
-		{"package_negation", renovatePackageRule{MatchPackageNames: []string{"!other"}, Enabled: new(true)}},
-		{"package_enabled", renovatePackageRule{MatchPackageNames: []string{"other", valid.MatchDepNames[0]}, Enabled: new(true)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := check([]renovatePackageRule{valid, tc.rule})
-			if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
-				t.Errorf("got %v, want overlap at packageRules[1]", err)
-			}
-		})
+	if len(rules) < 2 {
+		t.Fatal("expected both holds in renovate.json")
 	}
-	t.Run("unrelated_versions", func(t *testing.T) {
-		other := renovatePackageRule{MatchDepNames: []string{"other"}, AllowedVersions: "<8"}
-		if err := check([]renovatePackageRule{valid, other}); err != nil {
+	extra := renovatePackageRule{MatchPackageNames: []string{"@(typescript|other)"}, AllowedVersions: "<8"}
+	t.Run("before_holds", func(t *testing.T) {
+		if err := check(slices.Insert(slices.Clone(rules), len(rules)-2, extra)); err != nil {
 			t.Fatal(err)
 		}
 	})
-	t.Run("pattern_disable_only", func(t *testing.T) {
-		other := renovatePackageRule{MatchPackageNames: []string{"example/**"}, Enabled: new(false)}
-		if err := check([]renovatePackageRule{valid, other}); err != nil {
-			t.Fatal(err)
+	t.Run("after_holds", func(t *testing.T) {
+		err := check(append(slices.Clone(rules), extra))
+		want := fmt.Sprintf("packageRules[%d]", len(rules))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want first non-hold at %s", err, want)
 		}
 	})
+}
+
+func TestRenovate_RuleBetweenHolds(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	npm, err := findNpmHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := findTypescriptHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated := renovatePackageRule{MatchManagers: []string{"gomod"}, Enabled: new(false)}
+	err = checkRenovateConfigNpmHoldNotBumped([]renovatePackageRule{rules[npm], unrelated, rules[ts]})
+	if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
+		t.Errorf("got %v, want first non-hold at packageRules[1]", err)
+	}
 }
 
 func decodeHoldWithSelector(t *testing.T, valid renovatePackageRule, selector, value string) renovatePackageRule {
@@ -1000,7 +995,6 @@ func runHoldSelectorCases(t *testing.T, check func([]renovatePackageRule) error,
 
 func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
 	t.Helper()
-	runHoldOverlapCases(t, check, valid)
 	runHoldSelectorCases(t, check, valid)
 	t.Run("too_many_rules", func(t *testing.T) {
 		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
@@ -1044,6 +1038,7 @@ func TestRenovate_RenovateConfigNpmHoldNotBumped(t *testing.T) {
 	if err := checkRenovateConfigNpmHoldNotBumped(cfg.PackageRules); err != nil {
 		t.Fatalf("renovate.json: %v", err)
 	}
+	runHoldOrderCases(t, checkRenovateConfigNpmHoldNotBumped, cfg.PackageRules)
 	t.Run("NegativeCases", func(t *testing.T) {
 		rule := renovatePackageRule{
 			MatchManagers:  []string{"renovate-config"},
@@ -1066,6 +1061,7 @@ func TestRenovate_UITypescriptSkips70(t *testing.T) {
 	if err := checkUITypescriptSkips70(cfg.PackageRules); err != nil {
 		t.Fatalf("renovate.json: %v", err)
 	}
+	runHoldOrderCases(t, checkUITypescriptSkips70, cfg.PackageRules)
 	t.Run("NegativeCases", func(t *testing.T) {
 		rule := renovatePackageRule{
 			MatchManagers:   []string{"npm"},
@@ -1074,13 +1070,6 @@ func TestRenovate_UITypescriptSkips70(t *testing.T) {
 			AllowedVersions: `!/^7\.0\./`,
 		}
 		runHoldNegativeCases(t, checkUITypescriptSkips70, rule)
-		t.Run("mixed_case_package", func(t *testing.T) {
-			later := renovatePackageRule{MatchPackageNames: []string{"TypeScript"}, AllowedVersions: "<8"}
-			err := checkUITypescriptSkips70([]renovatePackageRule{rule, later})
-			if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
-				t.Errorf("got %v, want overlap at packageRules[1]", err)
-			}
-		})
 		disabled := rule
 		disabled.Enabled = new(false)
 		if err := checkUITypescriptSkips70([]renovatePackageRule{disabled}); err == nil {
