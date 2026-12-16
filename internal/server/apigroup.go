@@ -586,7 +586,9 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnv
 	if err != nil {
 		return
 	}
-	fmt.Fprintf(w, "event:message\ndata:%s\n\n", data)
+	if _, err := fmt.Fprintf(w, "event:message\ndata:%s\n\n", data); err != nil {
+		return
+	}
 	flusher.Flush()
 }
 

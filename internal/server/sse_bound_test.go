@@ -3,10 +3,27 @@ package server
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http/httptest"
 	"testing"
 	"time"
 )
+
+type failedSSEWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (*failedSSEWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestServer_WriteSSEMessageSkipsFlushOnWriteError(t *testing.T) {
+	w := &failedSSEWriter{httptest.NewRecorder()}
+	writeSSEMessage(w, w, messageEnvelope{Type: msgTypeActivity})
+	if w.Flushed {
+		t.Fatal("flushed SSE message after write failed")
+	}
+}
 
 type sseFrameRecorder struct {
 	*httptest.ResponseRecorder
@@ -28,9 +45,9 @@ func (w *sseFrameRecorder) Flush() {
 func TestServer_SSEReturnsOnContextCancel(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req := httptest.NewRequest("GET", "/api/events", nil).WithContext(ctx)
+	req := httptest.NewRequestWithContext(ctx, "GET", "/api/events", nil)
 	w := &sseFrameRecorder{httptest.NewRecorder(), make(chan struct{}, 1)}
 
 	done := make(chan struct{})

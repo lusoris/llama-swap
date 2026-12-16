@@ -291,6 +291,23 @@ func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
 		return s, local
 	}
 
+	checkAcceptedUnloadTimeouts(t, newServer)
+	checkRejectedUnloadTimeouts(t, newServer)
+
+	t.Run("unknown model 404 before timeout check", func(t *testing.T) {
+		s, local := newServer()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/nope?timeout=60", nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", w.Code)
+		}
+		if got := local.unloadCalls.Load(); got != 0 {
+			t.Errorf("unloadCalls = %d, want 0", got)
+		}
+	})
+}
+
+func checkAcceptedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubRouter)) {
 	accepted := []struct {
 		name  string
 		query string
@@ -305,7 +322,7 @@ func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, local := newServer()
 			w := httptest.NewRecorder()
-			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200", w.Code)
 			}
@@ -320,20 +337,6 @@ func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
 			}
 		})
 	}
-
-	checkRejectedUnloadTimeouts(t, newServer)
-
-	t.Run("unknown model 404 before timeout check", func(t *testing.T) {
-		s, local := newServer()
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/nope?timeout=60", nil))
-		if w.Code != http.StatusNotFound {
-			t.Errorf("status = %d, want 404", w.Code)
-		}
-		if got := local.unloadCalls.Load(); got != 0 {
-			t.Errorf("unloadCalls = %d, want 0", got)
-		}
-	})
 }
 
 func checkRejectedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubRouter)) {
@@ -353,7 +356,7 @@ func checkRejectedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubR
 		t.Run(tc.name, func(t *testing.T) {
 			s, local := newServer()
 			w := httptest.NewRecorder()
-			s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
 			if w.Code != http.StatusBadRequest {
 				t.Errorf("status = %d, want 400", w.Code)
 			}
