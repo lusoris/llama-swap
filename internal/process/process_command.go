@@ -297,7 +297,7 @@ func (l *lifecycle) onShutdown() {
 	l.setState(StateShutdown)
 	if l.cmd != nil {
 		p.handler.Store(nil)
-		p.killProcess(l.cmd, l.cmdCancel, l.cmdDone, parentCancelGraceTimeout, 0)
+		p.killProcess(l.cmd, l.cmdCancel, l.cmdDone, parentCancelGraceTimeout)
 		l.clearCmd()
 	}
 	l.notifyWaiters(fmt.Errorf("[%s] shutdown", p.id))
@@ -406,7 +406,7 @@ func (l *lifecycle) awaitStart(req startReq, cancelStart context.CancelFunc, res
 		cancelStart()
 		res := <-resultCh
 		if res.cmd != nil {
-			p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout, stop.timeout)
+			p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout)
 		}
 		l.setState(StateStopped)
 		l.notifyWaiters(ErrStartAborted)
@@ -426,7 +426,7 @@ func (l *lifecycle) awaitStart(req startReq, cancelStart context.CancelFunc, res
 		l.setState(StateShutdown)
 		res := <-resultCh
 		if res.cmd != nil {
-			p.killProcess(res.cmd, res.cancel, res.cmdDone, parentCancelGraceTimeout, 0)
+			p.killProcess(res.cmd, res.cancel, res.cmdDone, parentCancelGraceTimeout)
 		}
 		l.notifyWaiters(fmt.Errorf("[%s] shutdown", p.id))
 		l.respondRun(fmt.Errorf("[%s] shutdown", p.id))
@@ -497,7 +497,7 @@ func (l *lifecycle) onStop(stop stopReq) {
 	toreDown := l.cmd != nil
 	if l.cmd != nil {
 		l.setState(StateStopping)
-		l.p.killProcess(l.cmd, l.cmdCancel, l.cmdDone, stop.timeout, stop.timeout)
+		l.p.killProcess(l.cmd, l.cmdCancel, l.cmdDone, stop.timeout)
 		l.clearCmd()
 		l.p.handler.Store(nil)
 	}
@@ -585,7 +585,7 @@ func (p *ProcessCommand) newUpstreamCmd(args []string) (*exec.Cmd, context.Cance
 	cmd.Stderr = p.processLogger
 	cmd.Stdout = p.processLogger
 	cmd.Env = append(cmd.Environ(), p.config.Env...)
-	cmd.Cancel = func() error { return p.sendStopSignal(cmd, 0) }
+	cmd.Cancel = func() error { return p.sendStopSignal(cmd) }
 	cmd.WaitDelay = p.waitDelay
 	setProcAttributes(cmd)
 	return cmd, cmdCancel
@@ -623,7 +623,7 @@ type upstreamStart struct {
 }
 
 func (u *upstreamStart) abort(err error) startResult {
-	u.p.killProcess(u.cmd, u.cmdCancel, u.cmdDone, 5*time.Second, 0)
+	u.p.killProcess(u.cmd, u.cmdCancel, u.cmdDone, 5*time.Second)
 	return startResult{err: err}
 }
 
@@ -806,7 +806,7 @@ func (h *healthPoller) trackProgress(body []byte) {
 // sendStopSignal runs the configured CmdStop (if any) or sends SIGTERM to
 // the upstream process. Wired up as cmd.Cancel so it fires whenever the
 // cmd's context is cancelled.
-func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd, timeout time.Duration) error {
+func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		p.processLogger.Debugf("<%s> sendStopSignal() called with nil cmd or process, nothing to stop", p.id)
 		return nil
@@ -818,7 +818,7 @@ func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd, timeout time.Duration) er
 			strings.ReplaceAll(p.config.CmdStop, "${PID}", fmt.Sprintf("%d", pid)),
 		)
 		if err == nil {
-			return p.runStopCommand(stopArgs, cmd.Env, pid, timeout)
+			return p.runStopCommand(stopArgs, cmd.Env, pid)
 		}
 		// fall through to SIGTERM if sanitize failed
 		p.processLogger.Errorf("<%s> sendStopSignal() failed to sanitize CmdStop %q: %v, falling back to terminateProcessTree", p.id, p.config.CmdStop, err)
@@ -834,17 +834,11 @@ func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd, timeout time.Duration) er
 	return termErr
 }
 
-// runStopCommand bounds the sanitized CmdStop argv by timeout, the Stop
-// timeout when the stop came through Stop (so a per-call unload timeout also
-// bounds CmdStop). A non-positive timeout, used by cmd.Cancel, parent-context
-// cancellation and failed starts, keeps the configured UnloadTimeout (default
-// 30s).
+// runStopCommand runs the sanitized CmdStop argv with UnloadTimeout (default 30s).
 // A timeout kills the stop command's whole process group.
-func (p *ProcessCommand) runStopCommand(stopArgs, env []string, pid int, timeout time.Duration) error {
+func (p *ProcessCommand) runStopCommand(stopArgs, env []string, pid int) error {
 	p.processLogger.Debugf("<%s> sendStopSignal() running stop command: %s", p.id, strings.Join(stopArgs, " "))
-	if timeout <= 0 {
-		timeout = time.Duration(p.config.UnloadTimeout) * time.Second
-	}
+	timeout := time.Duration(p.config.UnloadTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -895,7 +889,7 @@ func (p *ProcessCommand) runStopCommand(stopArgs, env []string, pid int, timeout
 // cancel() is still invoked (deferred) to release the context, but only after
 // the process has exited and os/exec's ctx watcher has already torn down, so it
 // never re-fires cmd.Cancel.
-func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, cmdDone <-chan struct{}, gracefulTimeout, stopCmdTimeout time.Duration) {
+func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, cmdDone <-chan struct{}, gracefulTimeout time.Duration) {
 	if cancel == nil {
 		return
 	}
@@ -907,7 +901,7 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 	if cmd != nil {
 		go func() {
 			p.proxyLogger.Debugf("[%s] sending stop signal with timeout %v", p.id, gracefulTimeout)
-			if err := p.sendStopSignal(cmd, stopCmdTimeout); err != nil {
+			if err := p.sendStopSignal(cmd); err != nil {
 				p.proxyLogger.Warnf("[%s] stop signal failed: %v", p.id, err)
 			}
 		}()

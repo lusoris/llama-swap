@@ -84,12 +84,12 @@ $ curl -X POST "http://localhost:8080/api/models/unload/qwen-coder?timeout=5"
 The optional `timeout` query parameter overrides the model's `unloadTimeout`
 for one call. Specify a single whole number of seconds from 1 through the
 model's `unloadTimeout` (10 by default). Invalid values return HTTP 400
-and leave the model running. For a running model with `cmdStop`,
-the same value also bounds the stop command, so a stop command cut short (for
-example `docker stop`) may leave its container to be cleaned up later. A
-model that is still starting is torn down by the startup-abort path, which
-waits up to 5 seconds and runs `cmdStop` with the configured `unloadTimeout`,
-so the value does not shorten that case.
+and leave the model running. The value bounds how long llama-swap waits
+for the model process to exit before killing it. A `cmdStop` command (for
+example `docker stop`) keeps the configured `unloadTimeout`, so it may still
+be running when the unload returns. A model that is still starting is torn
+down by the startup-abort path, which waits up to 5 seconds, so the value
+does not shorten that case.
 
 The web UI's model list has an unload button per model that hits the same
 endpoint.

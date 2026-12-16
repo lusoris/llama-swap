@@ -343,49 +343,6 @@ func killChildFromPidFile(pidFile string) {
 	_ = proc.Kill()
 }
 
-func TestProcessCommand_CmdStopHonorsPerCallTimeout(t *testing.T) {
-	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "stop.pid")
-	// exec preserves the shell's PID so we can check the stop command itself.
-	p := newProcessCommand(t, config.ModelConfig{
-		Cmd:           "sleep 10",
-		CmdStop:       fmt.Sprintf("sh -c 'echo $$ > %q; exec sleep 10'", pidFile),
-		UnloadTimeout: 30,
-		Proxy:         "http://127.0.0.1:1",
-		CheckEndpoint: "none",
-	})
-	runAsync(t, p)
-
-	const timeout = 300 * time.Millisecond
-	deadline := time.Now().Add(timeout + 500*time.Millisecond)
-	stopped := make(chan error, 1)
-	go func() { stopped <- p.Stop(timeout) }()
-	select {
-	case err := <-stopped:
-		if err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
-	case <-time.After(time.Until(deadline)):
-		t.Fatal("Stop exceeded the per-call timeout and margin")
-	}
-
-	// Stop does not join the stop-command goroutine, so its PID file may
-	// appear after Stop returns; poll for it within the same deadline.
-	var pid int
-	if !waitFor(time.Until(deadline), func() bool {
-		pid = readPIDFile(dir, "stop.pid")
-		return pid > 1
-	}) {
-		t.Fatal("CmdStop did not record a valid PID")
-	}
-	if !waitFor(time.Until(deadline), func() bool {
-		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-	}) {
-		killChildFromPidFile(pidFile)
-		t.Fatalf("CmdStop PID %d still alive beyond the per-call timeout and margin", pid)
-	}
-}
-
 // TestProcessCommand_CmdStopDescendantReapedOnTimeout verifies that when CmdStop
 // backgrounds a long sleep child and itself hangs, it is bounded by UnloadTimeout
 // and its descendant is terminated when the stop timeout kills the stop process group.
