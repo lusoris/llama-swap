@@ -14,6 +14,10 @@ import (
 // The hand-written config is small, so cap every package rule scan.
 const maxRenovatePackageRules = 64
 
+// maxHoldRuleKeys bounds the raw-key scan of a hold rule; a valid hold has
+// at most six keys.
+const maxHoldRuleKeys = 16
+
 type renovateConfig struct {
 	CustomManagers []renovateCustomManager `json:"customManagers"`
 	PackageRules   []renovatePackageRule   `json:"packageRules"`
@@ -850,6 +854,9 @@ func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (i
 	if count != 1 {
 		return -1, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
 	}
+	if len(rules[hold].raw) > maxHoldRuleKeys {
+		return -1, fmt.Errorf("%s hold has %d keys, more than %d", dep, len(rules[hold].raw), maxHoldRuleKeys)
+	}
 	for key := range rules[hold].raw {
 		switch key {
 		case "description", "matchManagers", "matchFileNames", "matchDepNames", "enabled", "allowedVersions":
@@ -912,7 +919,80 @@ func checkUITypescriptSkips70(rules []renovatePackageRule) error {
 	if rule.Enabled != nil && !*rule.Enabled {
 		return fmt.Errorf("UI TypeScript updates must remain enabled outside 7.0.x")
 	}
+	if err := checkReviewedDisablingRules(rules); err != nil {
+		return err
+	}
 	return checkRenovateHoldOrder(rules, idx, findNpmHold)
+}
+
+// reviewedDisablingRules lists, by their match selectors, the rules allowed
+// to set enabled=false. A new disabling rule could switch the TypeScript hold
+// off without the hold noticing, so it fails here until reviewed and listed.
+// The praetor engine rule is recognised by shape (only matchPackageNames, all
+// naming praetor) because praetorctl adopt owns its package list.
+var reviewedDisablingRules = []string{
+	`{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}`,
+	`{"matchDepNames":["nvidia/cuda"],"matchFileNames":["docker/unified/build-image.sh"],"matchUpdateTypes":["major","minor","patch"]}`,
+	`{"matchDepNames":["npm"],"matchFileNames":["renovate.json"],"matchManagers":["renovate-config"]}`,
+}
+
+func checkReviewedDisablingRules(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
+	for i, rule := range rules {
+		if rule.Enabled == nil || *rule.Enabled || isPraetorEngineRule(rule) {
+			continue
+		}
+		sig, err := ruleSelectorSignature(rule)
+		if err != nil {
+			return fmt.Errorf("packageRules[%d]: %w", i, err)
+		}
+		if !slices.Contains(reviewedDisablingRules, sig) {
+			return fmt.Errorf("packageRules[%d] sets enabled=false and is not a reviewed disabling rule: %s", i, sig)
+		}
+	}
+	return nil
+}
+
+func isPraetorEngineRule(rule renovatePackageRule) bool {
+	if len(rule.MatchPackageNames) == 0 || len(rule.raw) > maxHoldRuleKeys ||
+		len(rule.MatchManagers)+len(rule.MatchFileNames)+len(rule.MatchDepNames)+len(rule.MatchDepTypes)+len(rule.MatchUpdateTypes) > 0 {
+		return false
+	}
+	for key := range rule.raw {
+		if strings.HasPrefix(key, "match") && key != "matchPackageNames" {
+			return false
+		}
+	}
+	for _, name := range rule.MatchPackageNames {
+		if !strings.Contains(name, "/praetor") {
+			return false
+		}
+	}
+	return true
+}
+
+func ruleSelectorSignature(rule renovatePackageRule) (string, error) {
+	if len(rule.raw) > maxHoldRuleKeys {
+		return "", fmt.Errorf("rule has %d keys, more than %d", len(rule.raw), maxHoldRuleKeys)
+	}
+	selectors := make(map[string]any, len(rule.raw))
+	for key, value := range rule.raw {
+		if !strings.HasPrefix(key, "match") {
+			continue
+		}
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
+			return "", fmt.Errorf("decode %s: %w", key, err)
+		}
+		selectors[key] = decoded
+	}
+	data, err := json.Marshal(selectors)
+	if err != nil {
+		return "", fmt.Errorf("encode selectors: %w", err)
+	}
+	return string(data), nil
 }
 
 func runHoldOrderCases(t *testing.T, check func([]renovatePackageRule) error, rules []renovatePackageRule) {
@@ -1082,4 +1162,40 @@ func TestRenovate_UITypescriptSkips70(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRenovate_UnreviewedDisablingRule(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	for _, tc := range []struct {
+		name string
+		rule renovatePackageRule
+	}{
+		{"typescript_off", renovatePackageRule{MatchFileNames: []string{"ui/package.json"}, MatchDepNames: []string{"typescript"}, Enabled: new(false)}},
+		{"pattern_off", renovatePackageRule{MatchPackageNames: []string{"*"}, Enabled: new(false)}},
+		{"praetor_plus_other", renovatePackageRule{MatchPackageNames: []string{"cordanaLLM/praetor", "typescript"}, Enabled: new(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkUITypescriptSkips70(slices.Insert(slices.Clone(rules), 0, tc.rule))
+			if err == nil || !strings.Contains(err.Error(), "not a reviewed disabling rule") {
+				t.Errorf("got %v, want an unreviewed disabling rule error", err)
+			}
+		})
+	}
+}
+
+func TestRenovate_HoldRuleKeyCap(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	idx, err := findTypescriptHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := slices.Clone(rules)
+	raw := make(map[string]json.RawMessage, maxHoldRuleKeys+1)
+	for i := range maxHoldRuleKeys + 1 {
+		raw[fmt.Sprintf("description%d", i)] = json.RawMessage(`""`)
+	}
+	broken[idx].raw = raw
+	if _, err := findTypescriptHold(broken); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("got %v, want a key-cap error", err)
+	}
 }
