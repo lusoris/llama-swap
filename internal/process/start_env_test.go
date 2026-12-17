@@ -1,10 +1,15 @@
 package process
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 )
@@ -21,25 +26,52 @@ func TestProcess_HelperUpstream(t *testing.T) {
 	if !ok {
 		val = "unset"
 	}
-	if err := os.WriteFile(out, []byte(val), 0o600); err != nil {
+	root, err := os.OpenRoot(filepath.Dir(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := root.WriteFile(filepath.Base(out), []byte(val), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	_ = http.ListenAndServe(addr, mux)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		t.Error(err)
+	}
 }
 
 // startedEnv starts p, waits for it, returns what the upstream saw for
 // PLACE_TEST, and stops it again.
 func startedEnv(t *testing.T, p *ProcessCommand, out string) string {
 	t.Helper()
-	if err := os.Remove(out); err != nil && !os.IsNotExist(err) {
+	root, err := os.OpenRoot(filepath.Dir(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := root.Remove(filepath.Base(out)); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	if err := p.EnsureReady(t.Context(), testStartTimeout); err != nil {
 		t.Fatalf("EnsureReady: %v", err)
 	}
-	got, err := os.ReadFile(out)
+	got, err := root.ReadFile(filepath.Base(out))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +97,11 @@ func newHelperProcess(t *testing.T, extraEnv ...string) (*ProcessCommand, string
 		HealthCheckTimeout: 10,
 		Env:                append([]string{"HELPER_OUT=" + out, "HELPER_ADDR=" + addr}, extraEnv...),
 	})
-	t.Cleanup(func() { p.Stop(testStopTimeout) })
+	t.Cleanup(func() {
+		if err := p.Stop(testStopTimeout); err != nil {
+			t.Errorf("stopping helper: %v", err)
+		}
+	})
 	return p, out
 }
 

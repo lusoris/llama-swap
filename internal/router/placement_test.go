@@ -117,7 +117,7 @@ func TestRouter_Placement_NoFitFailsClosed(t *testing.T) {
 	full := nvidiaA
 	full.FreeMB = 100
 	arb := NewArbiter(&funcProbe{fn: staticPool(full)})
-	arb.Loaded("m", full.ID, 8000)
+	arb.Loaded("m", full.ID, 8000, time.Now())
 	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
 
 	ev := swap(t, b, "m")
@@ -159,6 +159,18 @@ func TestRouter_Placement_FailureReleasesFence(t *testing.T) {
 
 	require.Error(t, swap(t, b, "m").Err)
 	require.NoError(t, swap(t, b, "other").Err, "device must be free for the next unmeasured model")
+}
+
+func TestRouter_Placement_KnownReservationReleasedOnStartFailure(t *testing.T) {
+	m := readyFake("m")
+	m.ensureErr = errors.New("start failed")
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	arb.Loaded("m", nvidiaA.ID, 20000, time.Now())
+	arb.Loaded("other", nvidiaA.ID, 20000, time.Now())
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
+	require.Error(t, swap(t, b, "m").Err)
+	_, err := arb.Place(context.Background(), "other")
+	assert.NoError(t, err, "failed start must release its reserved memory")
 }
 
 // Loaded is called with the used-memory growth measured after ready.
@@ -204,14 +216,14 @@ func TestRouter_Placement_RecordsMeasuredDelta(t *testing.T) {
 func TestRouter_Placement_WaitsForReadingAfterEviction(t *testing.T) {
 	m, old := readyFake("m"), readyFake("old")
 	old.setState(process.StateReady)
-	var stale atomic.Bool
-	stale.Store(true)
+	var calls atomic.Int32
 	probe := &funcProbe{fn: func() ([]Device, error) {
-		d := nvidiaA
+		n := calls.Add(1)
+		d := nvidiaB
 		d.Sampled = time.Now()
-		if stale.Load() {
+		if n == 1 || n == 3 {
+			d = nvidiaA
 			d.Sampled = time.Now().Add(-time.Hour)
-			stale.Store(false) // the next reading is fresh
 		}
 		return []Device{d}, nil
 	}}
@@ -219,6 +231,86 @@ func TestRouter_Placement_WaitsForReadingAfterEviction(t *testing.T) {
 
 	require.NoError(t, swap(t, b, "m", "old").Err)
 	assert.GreaterOrEqual(t, probe.calls.Load(), int32(2), "stale reading must be re-polled")
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-bbbb"}}, m.consumedStartEnvs())
+}
+
+func TestRouter_Placement_MissingMeasuredDeviceIsNotFresh(t *testing.T) {
+	assert.False(t, sampledAfter([]Device{nvidiaA}, time.Now().Add(-time.Second), nvidiaB.ID))
+	assert.False(t, sampledAfter([]Device{nvidiaA}, time.Time{}, nvidiaB.ID))
+}
+
+func TestRouter_Placement_ReadyAfterEvictionSkipsPlacement(t *testing.T) {
+	m, old := readyFake("m"), readyFake("old")
+	m.setState(process.StateReady)
+	old.setState(process.StateReady)
+	probe := &funcProbe{fn: func() ([]Device, error) { return nil, errors.New("must not probe") }}
+	b := newPlacementBase(t, map[string]process.Process{"m": m, "old": old}, NewArbiter(probe))
+	require.NoError(t, swap(t, b, "m", "old").Err)
+	assert.Zero(t, probe.calls.Load())
+	assert.Zero(t, m.runCalls.Load())
+}
+
+type stoppedAfterState struct {
+	*fakeProcess
+	once sync.Once
+}
+
+func (p *stoppedAfterState) State() process.ProcessState {
+	state := p.fakeProcess.State()
+	if state == process.StateReady {
+		p.once.Do(func() { p.setState(process.StateStopped) })
+	}
+	return state
+}
+
+func TestRouter_Placement_ReadyStopRaceStillPlaces(t *testing.T) {
+	m := &stoppedAfterState{fakeProcess: readyFake("m")}
+	m.setState(process.StateReady)
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-aaaa"}}, m.consumedStartEnvs())
+}
+
+func TestRouter_Placement_ProbeErrorRetriesUntilFresh(t *testing.T) {
+	m := readyFake("m")
+	var calls atomic.Int32
+	cause := errors.New("collector unavailable")
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		if calls.Add(1) == 1 {
+			return nil, cause
+		}
+		return staticPool(nvidiaA)()
+	}}
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(probe))
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-aaaa"}}, m.consumedStartEnvs())
+}
+
+func TestRouter_Placement_ProbeErrorDeadlineKeepsCause(t *testing.T) {
+	m := readyFake("m")
+	cause := errors.New("collector unavailable")
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(&funcProbe{
+		fn: func() ([]Device, error) { return nil, cause },
+	}))
+	b.config.HealthCheckTimeout = 1
+	err := swap(t, b, "m").Err
+	assert.ErrorIs(t, err, ErrProbe)
+	assert.ErrorIs(t, err, cause)
+	assert.Zero(t, m.runCalls.Load())
+}
+
+func TestRouter_Placement_UsesFreshPoolSnapshot(t *testing.T) {
+	m := readyFake("m")
+	var calls atomic.Int32
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		if calls.Add(1) == 2 {
+			return staticPool(nvidiaB)()
+		}
+		return staticPool(nvidiaA)()
+	}}
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(probe))
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-aaaa"}}, m.consumedStartEnvs())
 }
 
 // With no fresh reading in time the swap fails closed.

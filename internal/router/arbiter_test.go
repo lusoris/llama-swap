@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,7 @@ func TestArbiter_Place_SaturatedDevicePlacesOnIdlePeer(t *testing.T) {
 		{ID: "gpu-b", TotalMB: 24000, FreeMB: 23000},
 	}}
 	a := NewArbiter(probe)
-	a.Loaded("m", "gpu-b", 8000)
+	a.Loaded("m", "gpu-b", 8000, time.Now())
 
 	p, err := a.Place(context.Background(), "m")
 	require.NoError(t, err)
@@ -84,7 +85,7 @@ func TestArbiter_Place_WorstFitSpreads(t *testing.T) {
 		{ID: "gpu-b", TotalMB: 24000, FreeMB: 14000},
 	}}
 	a := NewArbiter(probe)
-	a.Loaded("m", "gpu-a", 4000)
+	a.Loaded("m", "gpu-a", 4000, time.Now())
 
 	p, err := a.Place(context.Background(), "m")
 	require.NoError(t, err)
@@ -97,7 +98,7 @@ func TestArbiter_Place_NoDeviceFits(t *testing.T) {
 		{ID: "gpu-b", TotalMB: 8000, FreeMB: 4000},
 	}}
 	a := NewArbiter(probe)
-	a.Loaded("m", "gpu-a", 8000)
+	a.Loaded("m", "gpu-a", 8000, time.Now())
 
 	_, err := a.Place(context.Background(), "m")
 	assert.ErrorIs(t, err, ErrNoFit)
@@ -137,7 +138,7 @@ func TestArbiter_Place_UnmeasuredModelFencesDevice(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "gpu-a", py.Device, "gpu-b is fenced while x loads unmeasured")
 
-	a.Loaded("x", "gpu-b", 6000)
+	a.Loaded("x", "gpu-b", 6000, time.Now())
 	probe.devs[1].FreeMB = 14000
 	pz, err := a.Place(context.Background(), "z")
 	require.NoError(t, err)
@@ -166,6 +167,85 @@ func TestArbiter_Release_DropsFenceWithoutFootprint(t *testing.T) {
 	px, err = a.Place(context.Background(), "x")
 	require.NoError(t, err)
 	assert.Equal(t, 0, px.NeedMB, "release records no footprint")
+}
+
+func TestArbiter_ReservationsPreventConcurrentOvercommit(t *testing.T) {
+	reading := []Device{
+		{ID: "a", FreeMB: 10000, Sampled: time.Now()},
+		{ID: "b", FreeMB: 9000, Sampled: time.Now()},
+	}
+	a := NewArbiter(&fakeProbe{devs: reading})
+	for _, model := range []string{"first", "second", "third"} {
+		a.Loaded(model, "a", 7000, time.Now())
+	}
+	first, err := a.PlaceWithDevices(reading, "first")
+	require.NoError(t, err)
+	second, err := a.PlaceWithDevices(reading, "second")
+	require.NoError(t, err)
+	assert.NotEqual(t, first.Device, second.Device)
+	_, err = a.PlaceWithDevices(reading, "third")
+	assert.ErrorIs(t, err, ErrNoFit)
+	a.Release("first")
+	third, err := a.PlaceWithDevices(reading, "third")
+	require.NoError(t, err)
+	assert.Equal(t, first.Device, third.Device)
+}
+
+func TestArbiter_ReplacingOwnReservationDoesNotDoubleCount(t *testing.T) {
+	reading := []Device{{ID: "a", FreeMB: 10000}}
+	a := NewArbiter(&fakeProbe{devs: reading})
+	a.Loaded("first", "a", 7000, time.Now())
+	_, err := a.PlaceWithDevices(reading, "first")
+	require.NoError(t, err)
+	_, err = a.PlaceWithDevices(reading, "first")
+	assert.NoError(t, err)
+}
+
+func TestArbiter_UnmeasuredReservationWaitsForPostReadySample(t *testing.T) {
+	old := time.Now().Add(-time.Second)
+	reading := []Device{{ID: "a", FreeMB: 10000, Sampled: old}}
+	a := NewArbiter(&fakeProbe{devs: reading})
+	_, err := a.PlaceWithDevices(reading, "unknown")
+	require.NoError(t, err)
+	a.Loaded("unknown", "a", 0, time.Now())
+	_, err = a.PlaceWithDevices(reading, "other")
+	assert.ErrorIs(t, err, ErrNoFit)
+	reading[0].Sampled = time.Now().Add(time.Second)
+	_, err = a.PlaceWithDevices(reading, "other")
+	assert.NoError(t, err)
+}
+
+func TestArbiter_KnownReservationWaitsForPostReadySample(t *testing.T) {
+	old := time.Now().Add(-time.Second)
+	reading := []Device{{ID: "a", FreeMB: 10000, Sampled: old}}
+	a := NewArbiter(&fakeProbe{devs: reading})
+	a.Loaded("first", "a", 7000, time.Now())
+	a.Loaded("second", "a", 7000, time.Now())
+	_, err := a.PlaceWithDevices(reading, "first")
+	require.NoError(t, err)
+	a.Loaded("first", "a", 0, time.Now())
+	_, err = a.PlaceWithDevices(reading, "second")
+	assert.ErrorIs(t, err, ErrNoFit)
+	reading[0].Sampled = time.Now().Add(time.Second)
+	_, err = a.PlaceWithDevices(reading, "second")
+	assert.NoError(t, err)
+}
+
+// A start that read the pool before another model was ready must still see
+// that model's memory as taken, even once its footprint was measured.
+func TestArbiter_MeasuredReservationCoversOlderReading(t *testing.T) {
+	reading := []Device{{ID: "a", FreeMB: 10000, Sampled: time.Now()}}
+	a := NewArbiter(&fakeProbe{devs: reading})
+	a.Loaded("second", "a", 7000, time.Now())
+	_, err := a.PlaceWithDevices(reading, "first")
+	require.NoError(t, err)
+	a.Loaded("first", "a", 7000, time.Now().Add(time.Second))
+	_, err = a.PlaceWithDevices(reading, "second")
+	assert.ErrorIs(t, err, ErrNoFit, "the older reading does not show first's memory")
+
+	after := []Device{{ID: "a", FreeMB: 8000, Sampled: time.Now().Add(2 * time.Second)}}
+	_, err = a.PlaceWithDevices(after, "second")
+	assert.NoError(t, err, "a newer reading retires the reservation")
 }
 
 // A request for a model that is not loaded triggers one warmup and stays

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/perf"
+	"github.com/mostlygeek/llama-swap/internal/process"
 )
 
 // Placement wiring: with routing.placement on, doSwap asks the Arbiter for a
@@ -71,12 +72,22 @@ func VisibilityEnv(d Device) ([]string, error) {
 func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) error {
 	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
 	defer cancel()
+	if b.processes[modelID].State() == process.StateReady {
+		// WaitReady cannot start a process. A concurrent stop may invalidate
+		// the snapshot; in that case continue through placement.
+		waitCtx, stopWaiting := context.WithTimeout(ctx, defaultPlacementPoll)
+		err := b.processes[modelID].WaitReady(waitCtx)
+		stopWaiting()
+		if err == nil && b.processes[modelID].State() == process.StateReady {
+			return nil
+		}
+	}
 
 	devs, err := b.freshPool(ctx, arb, stoppedAt, "")
 	if err != nil {
 		return fmt.Errorf("placing %s: %w", modelID, err)
 	}
-	pl, err := arb.Place(ctx, modelID)
+	pl, err := arb.PlaceWithDevices(devs, modelID)
 	if err != nil {
 		return fmt.Errorf("placing %s: %w", modelID, err)
 	}
@@ -95,7 +106,8 @@ func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Dura
 		arb.Release(modelID)
 		return err
 	}
-	arb.Loaded(modelID, dev.ID, b.measureDelta(arb, dev, timeout))
+	readyAt := time.Now()
+	arb.Loaded(modelID, dev.ID, b.measureDelta(arb, dev, readyAt, timeout), readyAt)
 	return nil
 }
 
@@ -114,10 +126,10 @@ func placedDevice(devs []Device, pl Placement) (Device, []string, error) {
 // measureDelta returns how much memory on dev grew since the baseline, read
 // from a sample taken after the model was ready. A reading that cannot be
 // taken is logged and counts as 0 (unmeasured), never as a guess.
-func (b *baseRouter) measureDelta(arb *Arbiter, dev Device, timeout time.Duration) int {
+func (b *baseRouter) measureDelta(arb *Arbiter, dev Device, readyAt time.Time, timeout time.Duration) int {
 	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
 	defer cancel()
-	devs, err := b.freshPool(ctx, arb, time.Now(), dev.ID)
+	devs, err := b.freshPool(ctx, arb, readyAt, dev.ID)
 	if err != nil {
 		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
 		return 0
@@ -141,35 +153,53 @@ func (b *baseRouter) freshPool(ctx context.Context, arb *Arbiter, notBefore time
 	}
 	limit := 1
 	if dl, ok := ctx.Deadline(); ok {
-		limit += int(time.Until(dl) / poll)
+		limit += int(time.Until(dl)/poll) + 1
 	}
+	var lastProbe error
 	for i := 0; i < limit; i++ {
 		devs, err := arb.Pool(ctx)
 		if err != nil {
-			return nil, err
-		}
-		if sampledAfter(devs, notBefore, only) {
+			if !errors.Is(err, ErrProbe) {
+				return nil, err
+			}
+			lastProbe = err
+		} else if sampledAfter(devs, notBefore, only) {
 			return devs, nil
+		}
+		if i == limit-1 {
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: no reading after %s: %w", ErrProbe, notBefore.Format(time.TimeOnly), ctx.Err())
+			return nil, freshPoolError(notBefore, lastProbe, ctx.Err())
 		case <-time.After(poll):
 		}
 	}
-	return nil, fmt.Errorf("%w: no reading after %s", ErrProbe, notBefore.Format(time.TimeOnly))
+	return nil, freshPoolError(notBefore, lastProbe, ctx.Err())
+}
+
+func freshPoolError(notBefore time.Time, probeErr, ctxErr error) error {
+	if probeErr != nil {
+		return fmt.Errorf("%w: no fresh reading after %s: %w", ErrProbe, notBefore.Format(time.TimeOnly), errors.Join(probeErr, ctxErr))
+	}
+	if ctxErr != nil {
+		return fmt.Errorf("%w: no reading after %s: %w", ErrProbe, notBefore.Format(time.TimeOnly), ctxErr)
+	}
+	return fmt.Errorf("%w: no reading after %s", ErrProbe, notBefore.Format(time.TimeOnly))
 }
 
 // sampledAfter reports whether the device named by only, or every device when
 // only is empty, was sampled after t. A zero t is always satisfied.
 func sampledAfter(devs []Device, t time.Time, only string) bool {
-	if t.IsZero() {
-		return true
-	}
+	found := only == "" && len(devs) > 0
 	for _, d := range devs {
-		if (only == "" || d.ID == only) && !d.Sampled.After(t) {
+		if only != "" && d.ID != only {
+			continue
+		}
+		found = true
+		if !t.IsZero() && !d.Sampled.After(t) {
 			return false
 		}
 	}
-	return true
+	return found
 }

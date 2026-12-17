@@ -4,7 +4,7 @@ summary: Turn on routing.placement so each model start is placed on a measured G
 category: guides
 tags: [routing, placement, gpu, vram, multi-gpu, cuda, rocm, intel, arbiter]
 config_keys: [routing, routing.placement, performance]
-updated: 2026-10-16
+updated: 2026-12-17
 ---
 
 # Placing models on the GPU with the most free memory
@@ -30,14 +30,16 @@ The setting defaults to `false`; with it off nothing changes.
    taken after that moment, so freed memory is counted.
 2. It picks a device. A model seen before needs the memory it used last time; a
    model never seen is placed on the emptiest device, and that device is held
-   for it until the model is ready.
+   until a reading taken after it is ready accounts for its memory. Known
+   footprints are reserved during starts so concurrent loads cannot overfill
+   a device using the same reading.
 3. It starts the model with the vendor's visibility variable for that device,
    for that one start only:
 
    | vendor | variable set |
    | --- | --- |
    | NVIDIA | `CUDA_VISIBLE_DEVICES=<GPU UUID from nvidia-smi>` |
-   | AMD | `ROCR_VISIBLE_DEVICES=<ROCm UUID, else the rocm-smi index>` |
+   | AMD | `ROCR_VISIBLE_DEVICES=<ROCm UUID>` |
    | Intel | `ZE_AFFINITY_MASK=<ordinal>` and `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` |
 
    The variable is added after the model's own `env`, so it wins over a
@@ -53,11 +55,16 @@ the model is not started, never started anywhere else:
 - **Memory cannot be read.** The performance monitor is off, has no reading
   yet, or the reading is too old. `performance.disabled: true` together with
   `routing.placement: true` is refused when the config loads.
+- **Readiness cannot be checked.** A model with `checkEndpoint: none` cannot
+  be used with placement: it could report ready before loading weights.
+  Configure a health endpoint that reports ready after weights load.
 - **No device fits.** Every GPU has less free memory than the model needed
   last time. Unload something or add a device.
 - **Unknown vendor.** The collector did not say which vendor a GPU is. This
   is the case for Apple, Windows and LACT-reported GPUs: their start fails
   with a `placement: cannot build device visibility` error.
+- **AMD UUID unavailable.** A rocm-smi index may differ from ROCr device
+  order, so an AMD GPU without a ROCm UUID fails closed.
 
 Placement only restricts devices through the variables above. A backend that
 ignores them, such as a Vulkan build, may still see every GPU.

@@ -1034,6 +1034,35 @@
                     ]
                 }
             }
+        },
+        {
+            "if": {
+                "properties": {
+                    "routing": {
+                        "properties": {
+                            "placement": { "const": true }
+                        },
+                        "required": ["placement"]
+                    }
+                },
+                "required": ["routing"]
+            },
+            "then": {
+                "properties": {
+                    "performance": {
+                        "properties": {
+                            "disabled": { "const": false }
+                        }
+                    },
+                    "models": {
+                        "additionalProperties": {
+                            "properties": {
+                                "checkEndpoint": { "not": { "const": "none" } }
+                            }
+                        }
+                    }
+                }
+            }
         }
     ]
 }

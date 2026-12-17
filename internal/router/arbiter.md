@@ -1,12 +1,11 @@
 # Accelerator arbiter
 
-Status: core implemented (`arbiter.go`, `internal/server/arbiter.go`):
-placement, footprint and fence bookkeeping, admission, and the HTTP surface.
-`VisibilityEnv` (`placement.go`) builds the per-vendor visibility variable
-for a placed device. Not yet wired: `doSwap` does not ask `Place` for a
-device, and process starts set no visibility variable; that is the next
-change. Until then, which device a model actually lands on still follows its
-`cmd`.
+Status: placement and admission are wired (`arbiter.go`, `placement.go`,
+`base.go`, `internal/server/arbiter.go`). `doSwap` waits for a fresh pool
+reading, places the model, and gives that start the vendor visibility variable.
+The arbiter reserves known footprints while starts are in flight; an
+unmeasured model holds its whole device. A reservation lasts until a reading
+sampled after ready accounts for the load, or the start fails.
 
 The arbiter decides on which accelerator a model loads and when a request
 for it is admitted. It treats every accelerator on the host as one pool and
@@ -43,8 +42,9 @@ A model's memory need is learned, not declared:
   delta on the device it chose. The footprint is keyed by model only, not by
   device, and keeps the largest delta seen.
 - A model with no recorded footprint is placed on the device with the most
-  measured free memory, and nothing else is co-placed on that device until
-  the footprint is recorded (one-shot fence released by the first `ready`).
+  measured free memory. Nothing else is co-placed there until a reading
+  sampled after ready accounts for its memory. Known footprints are
+  subtracted from the effective free memory until then.
 - Anti-thrash: a model stays resident at least `max(floor, 3 x measured load
   time)`, capped, before it is an eviction candidate (ported from qdo
   `compute_min_residency`).
@@ -83,7 +83,9 @@ type ModelLoader interface {
 func NewArbiter(probe MemoryProbe) *Arbiter
 func (a *Arbiter) Pool(ctx context.Context) ([]Device, error)        // empty or error: ErrProbe
 func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) // ErrProbe, ErrNoFit
-func (a *Arbiter) Loaded(model, device string, usedDeltaMB int)
+func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error)
+func (a *Arbiter) Loaded(model, device string, usedDeltaMB int, readyAt time.Time)
+func (a *Arbiter) Release(model string)
 func (a *Arbiter) Admit(ctx context.Context, model string, l ModelLoader) (Verdict, error)
 ```
 
@@ -101,7 +103,7 @@ Every response carries `"api": "arbiter/v1"`.
   `queued` with `position`, 503 `closed` with the reason, 404 for an unknown
   model.
 
-## Wiring (next change)
+## Wiring
 
 - `doSwap` asks `Place` for the device and passes `VisibilityEnv` of it to
   the process start for that one start. The model's `cmd` stays device-free.
