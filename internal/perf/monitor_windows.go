@@ -1,11 +1,9 @@
 package perf
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/logmon"
@@ -46,7 +44,7 @@ func tryNvidiaSmiWindows(ctx context.Context, every time.Duration, logger *logmo
 	}
 
 	cmd := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-gpu=index,name,uuid,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw",
+		nvidiaQueryFields,
 		"--format=csv,noheader,nounits",
 		"--loop", fmt.Sprintf("%d", sec),
 	)
@@ -65,22 +63,12 @@ func tryNvidiaSmiWindows(ctx context.Context, every time.Duration, logger *logmo
 	go func() {
 		defer close(ch)
 
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-
-			stat := ParseNvidiaSmiLine(line)
-			if stat != nil {
-				select {
-				case ch <- []GpuStat{*stat}:
-				default:
-				}
-			}
+		if err := ReadNvidiaSmiRounds(ctx, stdout, time.Duration(sec)*time.Second, ch, logger); err != nil && ctx.Err() == nil {
+			logger.Errorf("nvidia-smi read failed: %s", err)
 		}
-		cmd.Wait()
+		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+			logger.Errorf("nvidia-smi exited: %s", err)
+		}
 	}()
 
 	return ch, nil

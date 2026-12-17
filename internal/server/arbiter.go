@@ -63,6 +63,12 @@ func newGpuProbe(mon *perf.Monitor, every time.Duration) gpuProbe {
 	return p
 }
 
+// fresh reports whether a sample time is set, not in the future and at most
+// maxAge old.
+func (p gpuProbe) fresh(sampled, now time.Time) bool {
+	return !sampled.IsZero() && !sampled.After(now) && now.Sub(sampled) <= p.maxAge
+}
+
 func (p gpuProbe) Devices(context.Context) ([]router.Device, error) {
 	if p.latest == nil {
 		return nil, errors.New("performance monitor disabled")
@@ -78,7 +84,7 @@ func (p gpuProbe) Devices(context.Context) ([]router.Device, error) {
 		if g.MemTotalMB <= 0 || g.MemUsedMB < 0 || g.MemUsedMB > g.MemTotalMB {
 			continue
 		}
-		if g.Timestamp.IsZero() || now.Sub(g.Timestamp) > p.maxAge {
+		if !p.fresh(g.Timestamp, now) {
 			continue
 		}
 		id := g.UUID

@@ -19,9 +19,9 @@ are (see `design.md`).
 ## Rules it holds
 
 - One dynamic pool. Any model may load on any device that fits it. Adding,
-  removing or swapping a device needs no configuration change: devices come
-  from `internal/hw` (inventory, vendor) and `internal/perf` (measured used
-  and total memory per device).
+  removing or swapping a device needs no configuration change: the latest
+  `internal/perf` snapshot supplies each device's identity, vendor, and
+  measured used and total memory.
 - Placement comes from measured free memory only. No per-device model maps,
   no pins, no `capacity: 1`, no keep-warm, no infinite TTL. Existing upstream
   features with those shapes (`profiles.pins`, selector `pin`/`warm`) are left
@@ -47,9 +47,8 @@ A model's memory need is learned, not declared:
   measured free memory. Nothing else is co-placed there until a reading
   sampled after ready accounts for its memory. Known footprints are
   subtracted from each older reading's effective free memory.
-- Anti-thrash: a model stays resident at least `max(floor, 3 x measured load
-  time)`, capped, before it is an eviction candidate (ported from qdo
-  `compute_min_residency`).
+- The arbiter records a footprint and reservation; eviction remains with the
+  existing scheduler and matrix solver.
 
 ## Failure classes (folded from the issue 945 failover design)
 
@@ -69,9 +68,9 @@ design for upstream issue 945; it is not part of placement.
 
 ## In-process API
 
-The package is `internal/`, so other repositories cannot import it. Consumers
-(Aegis-OS lictor, praetor, epitrop, qdo) reach it over HTTP; the Go types
-below are the in-process API and the shape of the JSON.
+The package is `internal/`, so other repositories cannot import it. External
+consumers can use the HTTP endpoints; the Go types below define the in-process
+API and the shape of the JSON.
 
 ```go
 type MemoryProbe interface {
@@ -103,7 +102,7 @@ Every response carries `"api": "arbiter/v1"`.
   nothing is measured.
 - `POST /api/arbiter/admit {"model": "..."}` returns 200 `admitted`, 202
   `queued` with `position`, 503 `closed` with the reason, 404 for an unknown
-  model.
+  model, or 400 for an invalid body.
 
 ## Wiring
 
@@ -119,8 +118,9 @@ Every response carries `"api": "arbiter/v1"`.
     display-class PCI device on the host is in the reading. A GPU the reading
     lacks (an i915 iGPU, say) would shift the Level Zero ordinals, so then
     no Intel device gets an ordinal.
-- Until the collectors report a vendor, every device has an empty vendor and
-  placement refuses to start anything.
+- `nvidia-smi` reports NVIDIA, `rocm-smi` reports AMD, and the xe sysfs
+  collector reports Intel. LACT, D3DKMT, and the Apple collectors leave
+  vendor empty; placement on those readings fails closed.
 - With a matrix configured, the solver still limits which evictions are
   allowed; the arbiter picks among them by measured memory.
 

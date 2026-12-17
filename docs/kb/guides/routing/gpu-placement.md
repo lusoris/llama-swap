@@ -28,7 +28,7 @@ The setting defaults to `false`; with it off nothing changes.
 
 1. After the models being evicted have stopped, it waits for a GPU reading
    taken after that moment, so freed memory is counted.
-2. It picks a device. A model seen before needs the memory it used last time; a
+2. It picks a device. A model seen before needs the most memory it was measured using; a
    model never seen is placed on the emptiest device, and that device is held
    until a reading taken after it is ready accounts for its memory. Known
    footprints are reserved during starts so concurrent loads cannot overfill
@@ -60,10 +60,11 @@ the model is not started, never started anywhere else:
 - **Readiness cannot be checked.** A model with `checkEndpoint: none` cannot
   be used with placement: it could report ready before loading weights.
   Configure a health endpoint that reports ready after weights load.
-- **No device fits.** Every GPU has less free memory than the model needed
-  last time. Unload something or add a device.
+- **No device fits.** Every GPU has less free memory than the most the
+  model was measured using. Unload something or add a device.
 - **Unknown vendor.** The collector did not say which vendor a GPU is. This
-  is the case for Apple, Windows and LACT-reported GPUs: their start fails
+  is the case for Apple, Windows D3DKMT and LACT-reported GPUs; Windows
+  `nvidia-smi` does report NVIDIA. Starts on unknown-vendor readings fail
   with a `placement: cannot build device visibility` error.
 - **AMD UUID unavailable.** A rocm-smi index may differ from ROCr device
   order, so an AMD GPU without a ROCm UUID fails closed.

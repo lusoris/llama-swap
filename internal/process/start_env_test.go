@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +23,7 @@ import (
 // file named by HELPER_OUT, then serves /health until it is stopped.
 func TestProcess_HelperUpstream(t *testing.T) {
 	out, addr := os.Getenv("HELPER_OUT"), os.Getenv("HELPER_ADDR")
-	if out == "" || addr == "" {
+	if out == "" {
 		t.Skip("helper process only")
 	}
 	val, ok := os.LookupEnv("PLACE_TEST")
@@ -39,6 +41,12 @@ func TestProcess_HelperUpstream(t *testing.T) {
 	}()
 	if err := root.WriteFile(filepath.Base(out), []byte(val), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if addr == "" {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		<-ctx.Done()
+		return
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -100,6 +108,10 @@ func readSeen(t *testing.T, out string) string {
 }
 
 func newHelperProcess(t *testing.T, extraEnv ...string) (*ProcessCommand, string) {
+	return newHelperProcessWithProxy(t, "", extraEnv...)
+}
+
+func newHelperProcessWithProxy(t *testing.T, proxy string, extraEnv ...string) (*ProcessCommand, string) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -108,9 +120,14 @@ func newHelperProcess(t *testing.T, extraEnv ...string) (*ProcessCommand, string
 	out := t.TempDir() + "/seen"
 	port := getFreePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if proxy == "" {
+		proxy = "http://" + addr
+	} else {
+		addr = ""
+	}
 	p := newProcessCommand(t, config.ModelConfig{
 		Cmd:                exe + " -test.run=^TestProcess_HelperUpstream$ -test.timeout=60s",
-		Proxy:              "http://" + addr,
+		Proxy:              proxy,
 		CheckEndpoint:      "/health",
 		HealthCheckTimeout: 10,
 		Env:                append([]string{"HELPER_OUT=" + out, "HELPER_ADDR=" + addr}, extraEnv...),
@@ -168,8 +185,39 @@ func TestProcess_StartEnv_ReadyRequestDropsEnv(t *testing.T) {
 	}
 }
 
+// hasContent reports whether the file at path exists and is not empty.
+func hasContent(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Size() > 0
+}
+
+// awaitResult returns what result delivers, waiting at most testStartTimeout.
+func awaitResult(t *testing.T, result <-chan error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testStartTimeout)
+	defer cancel()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		t.Fatal("no result in time")
+		return nil
+	}
+}
+
 func TestProcess_StartEnv_CancelAfterAcceptanceKeepsEnv(t *testing.T) {
-	p, out := newHelperProcess(t)
+	var ready atomic.Bool
+	var written atomic.Pointer[string]
+	// Ready only once the caller has cancelled and the helper has recorded its
+	// environment, so neither has to win a race.
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() || !hasContent(*written.Load()) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer health.Close()
+	p, out := newHelperProcessWithProxy(t, health.URL)
+	written.Store(&out)
 	accepted := make(chan struct{}, 1)
 	stopEvents := event.On(func(e swaputil.ProcessStateChangeEvent) {
 		if e.ProcessName == p.id && e.NewState == string(StateStarting) {
@@ -181,16 +229,21 @@ func TestProcess_StartEnv_CancelAfterAcceptanceKeepsEnv(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { result <- p.EnsureReadyWithEnv(ctx, testStartTimeout, []string{"PLACE_TEST=placed"}) }()
+	acceptedCtx, stopAccepted := context.WithTimeout(t.Context(), testStartTimeout)
+	defer stopAccepted()
 	select {
 	case <-accepted:
-	case <-t.Context().Done():
+	case <-acceptedCtx.Done():
 		t.Fatal("start was not accepted")
 	}
 	cancel()
-	if err := <-result; !errors.Is(err, context.Canceled) {
+	if err := awaitResult(t, result); !errors.Is(err, context.Canceled) {
 		t.Fatalf("EnsureReadyWithEnv after cancel: %v", err)
 	}
-	if err := p.EnsureReady(t.Context(), testStartTimeout); err != nil {
+	ready.Store(true)
+	waitCtx, stopWait := context.WithTimeout(t.Context(), testStartTimeout)
+	defer stopWait()
+	if err := p.WaitReady(waitCtx); err != nil {
 		t.Fatalf("accepted start did not finish: %v", err)
 	}
 	if got := readSeen(t, out); got != "placed" {

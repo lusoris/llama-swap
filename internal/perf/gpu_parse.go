@@ -36,8 +36,16 @@ func ParseNvidiaSmiLine(line string) *GpuStat {
 		memUtil = float64(memUsed) / float64(memTotal) * 100
 	}
 
+	sampled := time.Now()
+	if len(fields) >= 11 {
+		stamp, err := time.ParseInLocation(nvidiaTimestampForm, strings.TrimSpace(fields[9]), time.Local)
+		if err != nil {
+			return nil
+		}
+		sampled = stamp
+	}
 	return &GpuStat{
-		Timestamp:   time.Now(),
+		Timestamp:   sampled,
 		Vendor:      VendorNVIDIA,
 		ID:          id,
 		Name:        name,
