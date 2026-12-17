@@ -275,6 +275,8 @@ type rocmSmiMeta struct {
 	deviceName string
 	cardSeries string
 	gfxVersion string
+	memTotalOK bool
+	memUsedOK  bool
 }
 
 type rocmColSetter func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool
@@ -356,12 +358,14 @@ var rocmSmiColSetters = map[string]rocmColSetter{
 	"VRAM Total Memory (B)": func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool {
 		if v, ok := parseRocmBytesToMB(col, val, logger); ok {
 			result.MemTotalMB = v
+			meta.memTotalOK = true
 		}
 		return true
 	},
 	"VRAM Total Used Memory (B)": func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool {
 		if v, ok := parseRocmBytesToMB(col, val, logger); ok {
 			result.MemUsedMB = v
+			meta.memUsedOK = true
 		}
 		return true
 	},
@@ -427,6 +431,9 @@ func parseRocmSmiLine(header string, line string, loggers ...*logmon.Monitor) *G
 
 	if result.ID == -1 {
 		return nil
+	}
+	if !meta.memTotalOK || !meta.memUsedOK {
+		result.MemTotalMB, result.MemUsedMB = 0, 0
 	}
 
 	if result.MemTotalMB > 0 {
@@ -570,10 +577,8 @@ func lactExtractTemps(temps map[string]lactTempEntry) (int, int) {
 
 func lactBuildGpuStat(stats lactDeviceStats, id string, name string, index int) GpuStat {
 	var memUsedMB, memTotalMB int
-	if stats.Vram.Used != nil {
+	if stats.Vram.Used != nil && stats.Vram.Total != nil {
 		memUsedMB = int(*stats.Vram.Used / 1024 / 1024)
-	}
-	if stats.Vram.Total != nil {
 		memTotalMB = int(*stats.Vram.Total / 1024 / 1024)
 	}
 

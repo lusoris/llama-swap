@@ -48,6 +48,15 @@ func TestServer_ArbiterProbe_OmitsUnreadableAndStale(t *testing.T) {
 	}, devs)
 }
 
+func TestServer_ArbiterProbe_OmitsUnreadableUsedMemory(t *testing.T) {
+	stat := perf.ParseNvidiaSmiLine("0, NVIDIA GPU, GPU-123, 65, 80, N/A, 10240, 75, 250")
+	require.NotNil(t, stat)
+	stat.Timestamp = arbiterNow
+	devs, err := fixedGpuProbe([]perf.GpuStat{*stat}).Devices(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, devs)
+}
+
 // intelProbe is a probe whose host lists the given Intel GPU addresses.
 func intelProbe(stats []perf.GpuStat, host []string, hostErr error) gpuProbe {
 	p := fixedGpuProbe(stats)

@@ -271,7 +271,7 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 		}
 		err = b.placedStart(arb, modelID, timeout, stoppedAt)
 	} else {
-		err = b.ensureReady(modelID, timeout)
+		err = b.ensureReady(modelID, timeout, nil)
 	}
 
 	select {
@@ -288,8 +288,8 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 // a TTL unload landing in that window used to leave the swap waiting on a
 // process nobody was ever going to start (issue #946). EnsureReady makes
 // the same decision inside the process, where the state is owned.
-func (b *baseRouter) ensureReady(modelID string, timeout time.Duration) error {
-	err := b.processes[modelID].EnsureReady(b.shutdownCtx, timeout)
+func (b *baseRouter) ensureReady(modelID string, timeout time.Duration, env []string) error {
+	err := b.processes[modelID].EnsureReadyWithEnv(b.shutdownCtx, timeout, env)
 	if err != nil && b.shutdownCtx.Err() == nil {
 		// Quiet during shutdown: every in-flight swap fails at once there, and
 		// that is expected rather than worth a warning per model.

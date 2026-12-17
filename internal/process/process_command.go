@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -88,6 +87,7 @@ type startReq struct {
 	timeout time.Duration
 	respond chan error
 	block   bool
+	env     []string
 }
 
 type stopReq struct {
@@ -121,11 +121,6 @@ type ProcessCommand struct {
 	// process. Defaults to cmdWaitDelay; tests override it to keep the
 	// pipe-close backstop from dominating their runtime.
 	waitDelay time.Duration
-
-	// startEnv holds the one-shot environment for the next start; see
-	// SetStartEnv. Guarded by startEnvMu: set by callers, consumed by run().
-	startEnvMu sync.Mutex
-	startEnv   []string
 
 	startCh     chan startReq
 	stopCh      chan stopReq
@@ -373,7 +368,7 @@ func (l *lifecycle) onStart(req startReq) bool {
 	startCtx, cancelStart := context.WithCancel(p.detachedCtx)
 	resultCh := make(chan startResult, 1)
 	go func() {
-		resultCh <- p.doStart(startCtx, req.timeout)
+		resultCh <- p.doStart(startCtx, req.timeout, req.env)
 	}()
 
 	pendingStop, alive := l.awaitStart(req, cancelStart, resultCh)
@@ -586,13 +581,13 @@ func (p *ProcessCommand) newProxyHandler(reverseProxy *httputil.ReverseProxy) ht
 // teardown path killProcess sends the stop signal directly instead, so
 // cmd.WaitDelay only acts as the inherited-pipe backstop measured from
 // process exit (see killProcess).
-func (p *ProcessCommand) newUpstreamCmd(args []string) (*exec.Cmd, context.CancelFunc) {
+func (p *ProcessCommand) newUpstreamCmd(args, env []string) (*exec.Cmd, context.CancelFunc) {
 	cmdCtx, cmdCancel := context.WithCancel(p.detachedCtx)
 	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
 	cmd.Stderr = p.processLogger
 	cmd.Stdout = p.processLogger
 	cmd.Env = append(cmd.Environ(), p.config.Env...)
-	cmd.Env = append(cmd.Env, p.takeStartEnv()...)
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Cancel = func() error { return p.sendStopSignal(cmd) }
 	cmd.WaitDelay = p.waitDelay
 	setProcAttributes(cmd)
@@ -645,8 +640,8 @@ func (u *upstreamStart) ready() startResult {
 }
 
 // startUpstream launches the upstream process and starts watching it.
-func (p *ProcessCommand) startUpstream(args []string, handlerFn http.HandlerFunc) (*upstreamStart, error) {
-	cmd, cmdCancel := p.newUpstreamCmd(args)
+func (p *ProcessCommand) startUpstream(args, env []string, handlerFn http.HandlerFunc) (*upstreamStart, error) {
+	cmd, cmdCancel := p.newUpstreamCmd(args, env)
 
 	p.proxyLogger.Debugf("<%s> Executing start command: %s, env: %s", p.id, strings.Join(args, " "), strings.Join(p.config.Env, ", "))
 
@@ -680,7 +675,7 @@ func (p *ProcessCommand) resolveStart() ([]string, *url.URL, error) {
 	return args, proxyURL, nil
 }
 
-func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout time.Duration) startResult {
+func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout time.Duration, env []string) startResult {
 	args, proxyURL, err := p.resolveStart()
 	if err != nil {
 		return startResult{err: err}
@@ -689,7 +684,10 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	reverseProxy := p.newReverseProxy(proxyURL)
 	handlerFn := p.newProxyHandler(reverseProxy)
 
-	up, err := p.startUpstream(args, handlerFn)
+	if startCtx.Err() != nil {
+		return startResult{err: ErrStartAborted}
+	}
+	up, err := p.startUpstream(args, env, handlerFn)
 	if err != nil {
 		return startResult{err: err}
 	}
@@ -934,23 +932,6 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 	<-cmdDone
 }
 
-// SetStartEnv implements Process.
-func (p *ProcessCommand) SetStartEnv(env []string) {
-	p.startEnvMu.Lock()
-	defer p.startEnvMu.Unlock()
-	p.startEnv = slices.Clone(env)
-}
-
-// takeStartEnv returns the pending one-shot environment and clears it, so only
-// the start that takes it sees it.
-func (p *ProcessCommand) takeStartEnv() []string {
-	p.startEnvMu.Lock()
-	defer p.startEnvMu.Unlock()
-	env := p.startEnv
-	p.startEnv = nil
-	return env
-}
-
 func (p *ProcessCommand) ID() string {
 	return p.id
 }
@@ -983,9 +964,15 @@ func (p *ProcessCommand) Run(timeout time.Duration) error {
 // not inspect State() first — that read races the run loop and is what caused
 // issue #946.
 func (p *ProcessCommand) EnsureReady(ctx context.Context, timeout time.Duration) error {
+	return p.EnsureReadyWithEnv(ctx, timeout, nil)
+}
+
+// EnsureReadyWithEnv binds a copy of env to the start request accepted by run.
+func (p *ProcessCommand) EnsureReadyWithEnv(ctx context.Context, timeout time.Duration, env []string) error {
 	req := startReq{
 		timeout: timeout,
 		respond: make(chan error, 1),
+		env:     slices.Clone(env),
 	}
 	select {
 	case p.startCh <- req:

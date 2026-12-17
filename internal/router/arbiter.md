@@ -4,8 +4,10 @@ Status: placement and admission are wired (`arbiter.go`, `placement.go`,
 `base.go`, `internal/server/arbiter.go`). `doSwap` waits for a fresh pool
 reading, places the model, and gives that start the vendor visibility variable.
 The arbiter reserves known footprints while starts are in flight; an
-unmeasured model holds its whole device. A reservation lasts until a reading
-sampled after ready accounts for the load, or the start fails.
+unmeasured model holds its whole device. Each placement reading counts a
+reservation until that device was sampled after the load became ready. The
+entry remains for older concurrent readings and leaves on release or the
+same model's next placement.
 
 The arbiter decides on which accelerator a model loads and when a request
 for it is admitted. It treats every accelerator on the host as one pool and
@@ -44,7 +46,7 @@ A model's memory need is learned, not declared:
 - A model with no recorded footprint is placed on the device with the most
   measured free memory. Nothing else is co-placed there until a reading
   sampled after ready accounts for its memory. Known footprints are
-  subtracted from the effective free memory until then.
+  subtracted from each older reading's effective free memory.
 - Anti-thrash: a model stays resident at least `max(floor, 3 x measured load
   time)`, capped, before it is an eviction candidate (ported from qdo
   `compute_min_residency`).

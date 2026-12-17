@@ -51,6 +51,36 @@ func TestParseRocmSmiLine_ValidLine_v7(t *testing.T) {
 	assert.Equal(t, 50.0, stat.MemUtilPct)
 }
 
+func TestParseRocmSmiLine_UnreadableMemory(t *testing.T) {
+	for _, tc := range []struct{ header, line string }{
+		{"device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,N/A"},
+		{"device,VRAM Total Memory (B)", "card0,34359738368"},
+		{"device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,-1"},
+	} {
+		stat := parseRocmSmiLine(tc.header, tc.line)
+		require.NotNil(t, stat)
+		assert.Zero(t, stat.MemTotalMB)
+		assert.Zero(t, stat.MemUsedMB)
+	}
+	stat := parseRocmSmiLine("device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,0")
+	require.NotNil(t, stat)
+	assert.Equal(t, 32768, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
+}
+
+func TestLactBuildGpuStat_UnreadableMemory(t *testing.T) {
+	var stats lactDeviceStats
+	total, used := uint64(8*1024*1024*1024), uint64(0)
+	stats.Vram.Total = &total
+	stat := lactBuildGpuStat(stats, "gpu", "GPU", 0)
+	assert.Zero(t, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
+	stats.Vram.Used = &used
+	stat = lactBuildGpuStat(stats, "gpu", "GPU", 0)
+	assert.Equal(t, 8192, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
+}
+
 func TestParseRocmSmiLine_InvalidLines(t *testing.T) {
 	header := "device,GPU ID,Temperature (Sensor edge) (C),Temperature (Sensor junction) (C),Temperature (Sensor memory) (C),Fan speed (level),Fan speed (%),Fan RPM,Average Graphics Package Power (W),GPU use (%),GPU memory use (%),Memory Activity,VRAM Total Memory (B),VRAM Total Used Memory (B),Card series,Card model,Card vendor,Card SKU"
 

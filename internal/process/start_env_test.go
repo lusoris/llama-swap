@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 // TestProcess_HelperUpstream is not a test. The start-env tests launch this
@@ -54,7 +56,7 @@ func TestProcess_HelperUpstream(t *testing.T) {
 
 // startedEnv starts p, waits for it, returns what the upstream saw for
 // PLACE_TEST, and stops it again.
-func startedEnv(t *testing.T, p *ProcessCommand, out string) string {
+func startedEnv(t *testing.T, p *ProcessCommand, out string, env ...string) string {
 	t.Helper()
 	root, err := os.OpenRoot(filepath.Dir(out))
 	if err != nil {
@@ -68,15 +70,31 @@ func startedEnv(t *testing.T, p *ProcessCommand, out string) string {
 	if err := root.Remove(filepath.Base(out)); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	if err := p.EnsureReady(t.Context(), testStartTimeout); err != nil {
+	if err := p.EnsureReadyWithEnv(t.Context(), testStartTimeout, env); err != nil {
 		t.Fatalf("EnsureReady: %v", err)
 	}
-	got, err := root.ReadFile(filepath.Base(out))
+	got := readSeen(t, out)
+	if err := p.Stop(testStopTimeout); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	return got
+}
+
+// readSeen returns what the helper upstream recorded in out.
+func readSeen(t *testing.T, out string) string {
+	t.Helper()
+	root, err := os.OpenRoot(filepath.Dir(out))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Stop(testStopTimeout); err != nil {
-		t.Fatalf("Stop: %v", err)
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, err := root.ReadFile(filepath.Base(out))
+	if err != nil {
+		t.Fatal(err)
 	}
 	return string(got)
 }
@@ -109,8 +127,7 @@ func newHelperProcess(t *testing.T, extraEnv ...string) (*ProcessCommand, string
 func TestProcess_StartEnv_AppliesToNextStartOnly(t *testing.T) {
 	p, out := newHelperProcess(t)
 
-	p.SetStartEnv([]string{"PLACE_TEST=first"})
-	if got := startedEnv(t, p, out); got != "first" {
+	if got := startedEnv(t, p, out, "PLACE_TEST=first"); got != "first" {
 		t.Fatalf("first start saw PLACE_TEST=%q, want first", got)
 	}
 	if got := startedEnv(t, p, out); got != "unset" {
@@ -118,7 +135,7 @@ func TestProcess_StartEnv_AppliesToNextStartOnly(t *testing.T) {
 	}
 }
 
-// Without SetStartEnv the environment is exactly the configured one.
+// Without request env the environment is exactly the configured one.
 func TestProcess_StartEnv_UnsetChangesNothing(t *testing.T) {
 	p, out := newHelperProcess(t, "PLACE_TEST=configured")
 	if got := startedEnv(t, p, out); got != "configured" {
@@ -129,18 +146,67 @@ func TestProcess_StartEnv_UnsetChangesNothing(t *testing.T) {
 // The one-shot env wins over a configured value for the same key.
 func TestProcess_StartEnv_OverridesConfiguredEnv(t *testing.T) {
 	p, out := newHelperProcess(t, "PLACE_TEST=configured")
-	p.SetStartEnv([]string{"PLACE_TEST=placed"})
-	if got := startedEnv(t, p, out); got != "placed" {
+	if got := startedEnv(t, p, out, "PLACE_TEST=placed"); got != "placed" {
 		t.Fatalf("saw PLACE_TEST=%q, want placed", got)
 	}
 }
 
-// SetStartEnv(nil) clears an env no start has consumed.
-func TestProcess_StartEnv_NilClearsPending(t *testing.T) {
+// A request on an already ready process drops its env rather than saving it.
+func TestProcess_StartEnv_ReadyRequestDropsEnv(t *testing.T) {
 	p, out := newHelperProcess(t)
-	p.SetStartEnv([]string{"PLACE_TEST=stale"})
-	p.SetStartEnv(nil)
+	if err := p.EnsureReady(t.Context(), testStartTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.EnsureReadyWithEnv(t.Context(), testStartTimeout, []string{"PLACE_TEST=stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Stop(testStopTimeout); err != nil {
+		t.Fatal(err)
+	}
 	if got := startedEnv(t, p, out); got != "unset" {
 		t.Fatalf("saw PLACE_TEST=%q, want unset", got)
+	}
+}
+
+func TestProcess_StartEnv_CancelAfterAcceptanceKeepsEnv(t *testing.T) {
+	p, out := newHelperProcess(t)
+	accepted := make(chan struct{}, 1)
+	stopEvents := event.On(func(e swaputil.ProcessStateChangeEvent) {
+		if e.ProcessName == p.id && e.NewState == string(StateStarting) {
+			accepted <- struct{}{}
+		}
+	})
+	defer stopEvents()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- p.EnsureReadyWithEnv(ctx, testStartTimeout, []string{"PLACE_TEST=placed"}) }()
+	select {
+	case <-accepted:
+	case <-t.Context().Done():
+		t.Fatal("start was not accepted")
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureReadyWithEnv after cancel: %v", err)
+	}
+	if err := p.EnsureReady(t.Context(), testStartTimeout); err != nil {
+		t.Fatalf("accepted start did not finish: %v", err)
+	}
+	if got := readSeen(t, out); got != "placed" {
+		t.Fatalf("accepted start saw PLACE_TEST=%q, want placed", got)
+	}
+}
+
+func TestProcess_StartEnv_CancelledDoStartLaunchesNothing(t *testing.T) {
+	p, out := newHelperProcess(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := p.doStart(ctx, testStartTimeout, []string{"PLACE_TEST=placed"})
+	if !errors.Is(result.err, ErrStartAborted) {
+		t.Fatalf("doStart: %v, want ErrStartAborted", result.err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("cancelled start wrote output: %v", err)
 	}
 }

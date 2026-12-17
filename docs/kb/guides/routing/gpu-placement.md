@@ -53,8 +53,10 @@ Placement fails closed. The request that triggered the start gets an error and
 the model is not started, never started anywhere else:
 
 - **Memory cannot be read.** The performance monitor is off, has no reading
-  yet, or the reading is too old. `performance.disabled: true` together with
-  `routing.placement: true` is refused when the config loads.
+  yet, the reading is too old, or either used or total memory is unreadable.
+  A card with unreadable memory is omitted from the pool.
+  `performance.disabled: true` together with `routing.placement: true` is
+  refused when the config loads.
 - **Readiness cannot be checked.** A model with `checkEndpoint: none` cannot
   be used with placement: it could report ready before loading weights.
   Configure a health endpoint that reports ready after weights load.

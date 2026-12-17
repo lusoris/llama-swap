@@ -135,12 +135,11 @@ func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) {
 }
 
 // PlaceWithDevices uses the exact reading selected by the caller. A settled
-// reservation is retired only when this reading includes its ready memory.
+// reservation counts only for readings sampled before its load was ready.
 func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.reservations, model)
-	a.retireSampled(devs)
 	need := a.footprints[model]
 	var best *Device
 	bestFree := 0
@@ -162,24 +161,10 @@ func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, erro
 	return Placement{Model: model, Device: best.ID, NeedMB: need}, nil
 }
 
-func (a *Arbiter) retireSampled(devs []Device) {
-	for model, r := range a.reservations {
-		if r.readyAt.IsZero() {
-			continue
-		}
-		for _, d := range devs {
-			if d.ID == r.device && d.Sampled.After(r.readyAt) {
-				delete(a.reservations, model)
-				break
-			}
-		}
-	}
-}
-
 func (a *Arbiter) effectiveFree(d *Device, model string) (int, bool) {
 	free := d.FreeMB
 	for m, r := range a.reservations {
-		if m != model && r.device == d.ID {
+		if m != model && r.device == d.ID && (r.readyAt.IsZero() || !d.Sampled.After(r.readyAt)) {
 			if r.needMB == 0 {
 				return 0, true
 			}
@@ -191,9 +176,8 @@ func (a *Arbiter) effectiveFree(d *Device, model string) (int, bool) {
 
 // Loaded records that model reached ready on device at readyAt, using
 // usedDeltaMB of its memory (0 when unmeasured). The footprint keeps the
-// largest delta seen. The reservation stays until a reading sampled after
-// readyAt is placed on: another start may still hold an older reading, which
-// does not show this model's memory.
+// largest delta seen. Each reading decides whether the reservation still
+// counts: another start may hold an older reading without this model's memory.
 func (a *Arbiter) Loaded(model, device string, usedDeltaMB int, readyAt time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

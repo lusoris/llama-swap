@@ -248,6 +248,26 @@ func TestArbiter_MeasuredReservationCoversOlderReading(t *testing.T) {
 	assert.NoError(t, err, "a newer reading retires the reservation")
 }
 
+func TestArbiter_OlderReadingKeepsReservationAfterNewerPlacement(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(time.Second), t0.Add(2*time.Second)
+	old := []Device{{ID: "a", FreeMB: 10000, Sampled: t0}, {ID: "b", FreeMB: 5000, Sampled: t0}}
+	newer := []Device{{ID: "a", FreeMB: 3000, Sampled: t2}, {ID: "b", FreeMB: 9000, Sampled: t2}}
+	a := NewArbiter(&fakeProbe{})
+	for _, model := range []string{"A", "B", "C"} {
+		a.Loaded(model, "a", 7000, time.Time{})
+	}
+	placed, err := a.PlaceWithDevices(old, "A")
+	require.NoError(t, err)
+	require.Equal(t, "a", placed.Device)
+	a.Loaded("A", "a", 7000, t1)
+	placed, err = a.PlaceWithDevices(newer, "C")
+	require.NoError(t, err)
+	require.Equal(t, "b", placed.Device)
+	_, err = a.PlaceWithDevices(old, "B")
+	assert.ErrorIs(t, err, ErrNoFit)
+}
+
 // A request for a model that is not loaded triggers one warmup and stays
 // queued; it is admitted only once the physical model reports ready.
 func TestArbiter_Admit_UnloadedModelQueuedUntilReady(t *testing.T) {

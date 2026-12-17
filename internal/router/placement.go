@@ -98,10 +98,7 @@ func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Dura
 	}
 	b.logger.Infof("%s: placing %s on %s (%s)", b.name, modelID, dev.ID, dev.Name)
 
-	target := b.processes[modelID]
-	target.SetStartEnv(env)
-	err = b.ensureReady(modelID, timeout)
-	target.SetStartEnv(nil) // one start only, even if none happened
+	err = b.ensureReady(modelID, timeout, env)
 	if err != nil {
 		arb.Release(modelID)
 		return err

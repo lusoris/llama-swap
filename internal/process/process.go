@@ -63,12 +63,10 @@ type Process interface {
 	//	shutdown -> returns an error
 	EnsureReady(ctx context.Context, timeout time.Duration) error
 
-	// SetStartEnv sets extra KEY=VALUE environment entries for the next start
-	// only. They are applied after the model's configured env, so they win on
-	// a repeated key. The next start consumes them; a nil or empty slice
-	// clears any that are still pending. Nothing is applied to a process that
-	// is already running.
-	SetStartEnv(env []string)
+	// EnsureReadyWithEnv passes extra KEY=VALUE entries to this start request.
+	// They win over configured env on repeated keys. An already ready process
+	// returns without applying env; later requests never inherit it.
+	EnsureReadyWithEnv(ctx context.Context, timeout time.Duration, env []string) error
 
 	// Stop blocks until the process has terminated. It returns nil when
 	// the process terminated as expected (exit 0)

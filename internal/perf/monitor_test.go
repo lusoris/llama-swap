@@ -560,6 +560,20 @@ func TestParseNvidiaSmiLine_ZeroMemoryTotal(t *testing.T) {
 	assert.Equal(t, 0.0, stat.MemUtilPct)
 }
 
+func TestParseNvidiaSmiLine_UnreadableMemory(t *testing.T) {
+	for _, fields := range [][2]string{{"N/A", "10240"}, {"[N/A]", "10240"}, {"0", "N/A"}, {"-1", "10240"}} {
+		line := "0, NVIDIA GPU, GPU-123, 65, 80, " + fields[0] + ", " + fields[1] + ", 75, 250"
+		stat := ParseNvidiaSmiLine(line)
+		require.NotNil(t, stat)
+		assert.Zero(t, stat.MemUsedMB)
+		assert.Zero(t, stat.MemTotalMB)
+	}
+	stat := ParseNvidiaSmiLine("0, NVIDIA GPU, GPU-123, 65, 80, 0, 10240, 75, 250")
+	require.NotNil(t, stat)
+	assert.Zero(t, stat.MemUsedMB)
+	assert.Equal(t, 10240, stat.MemTotalMB)
+}
+
 const ioregSample = `+-o AGXAcceleratorG13X  <class AGXAcceleratorG13X, id 0x1000009a1, registered, matched, active, busy 0 (39191 ms), retain 108>
     {
       "model" = "Apple M1 Pro"

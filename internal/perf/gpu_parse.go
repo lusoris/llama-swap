@@ -23,8 +23,11 @@ func ParseNvidiaSmiLine(line string) *GpuStat {
 	uuid := strings.TrimSpace(fields[2])
 	tempC, _ := strconv.Atoi(strings.TrimSpace(fields[3]))
 	gpuUtil, _ := strconv.ParseFloat(strings.TrimSpace(fields[4]), 64)
-	memUsed, _ := strconv.Atoi(strings.TrimSpace(fields[5]))
-	memTotal, _ := strconv.Atoi(strings.TrimSpace(fields[6]))
+	memUsed, usedErr := strconv.Atoi(strings.TrimSpace(fields[5]))
+	memTotal, totalErr := strconv.Atoi(strings.TrimSpace(fields[6]))
+	if usedErr != nil || totalErr != nil || memUsed < 0 || memTotal < 0 {
+		memUsed, memTotal = 0, 0
+	}
 	fanSpeed, _ := strconv.ParseFloat(strings.TrimSpace(fields[7]), 64)
 	powerDraw, _ := strconv.ParseFloat(strings.TrimSpace(fields[8]), 64)
 
