@@ -208,6 +208,12 @@ func (l *lifecycle) setState(s ProcessState) {
 	old := l.state
 	l.state = s
 	next := &Status{State: s}
+	if prev := l.p.status.Load(); prev != nil {
+		next.StoppedAt = prev.StoppedAt
+	}
+	if s == StateStopped && old != StateStopped {
+		next.StoppedAt = time.Now()
+	}
 	if s == StateReady {
 		if old == StateReady {
 			next.ReadySince = l.p.status.Load().ReadySince

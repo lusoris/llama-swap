@@ -69,8 +69,8 @@ func VisibilityEnv(d Device) ([]string, error) {
 // measured footprint. stoppedAt is when the evictions finished, or zero when
 // there were none: placement and the baseline then rest on a reading taken
 // after it.
-func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) error {
-	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
+func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	if b.processes[modelID].State() == process.StateReady {
 		// WaitReady cannot start a process. A concurrent stop may invalidate
@@ -91,6 +91,12 @@ func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Dura
 	if err != nil {
 		return fmt.Errorf("placing %s: %w", modelID, err)
 	}
+	// An unload can cancel after placement but before readiness or measurement.
+	defer func() {
+		if parent.Err() != nil {
+			arb.Release(modelID)
+		}
+	}()
 	dev, env, err := placedDevice(devs, pl)
 	if err != nil {
 		arb.Release(modelID)
@@ -98,13 +104,19 @@ func (b *baseRouter) placedStart(arb *Arbiter, modelID string, timeout time.Dura
 	}
 	b.logger.Infof("%s: placing %s on %s (%s)", b.name, modelID, dev.ID, dev.Name)
 
-	err = b.ensureReady(modelID, timeout, env)
+	// parent, not ctx: the process extends its own start deadline while the
+	// model reports loading progress, so a fixed one must not cut it off.
+	err = b.ensureReady(parent, modelID, timeout, env)
 	if err != nil {
 		arb.Release(modelID)
 		return err
 	}
 	readyAt := time.Now()
-	arb.Loaded(modelID, dev.ID, b.measureDelta(arb, dev, readyAt, timeout), readyAt)
+	delta := b.measureDelta(parent, arb, dev, readyAt, timeout)
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	arb.Loaded(modelID, dev.ID, delta, readyAt)
 	return nil
 }
 
@@ -123,12 +135,18 @@ func placedDevice(devs []Device, pl Placement) (Device, []string, error) {
 // measureDelta returns how much memory on dev grew since the baseline, read
 // from a sample taken after the model was ready. A reading that cannot be
 // taken is logged and counts as 0 (unmeasured), never as a guess.
-func (b *baseRouter) measureDelta(arb *Arbiter, dev Device, readyAt time.Time, timeout time.Duration) int {
-	ctx, cancel := context.WithTimeout(b.shutdownCtx, timeout)
+func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Device, readyAt time.Time, timeout time.Duration) int {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	devs, err := b.freshPool(ctx, arb, readyAt, dev.ID)
 	if err != nil {
-		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
+		if parent.Err() == nil {
+			b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
+		}
+		return 0
+	}
+	if b.stoppedDuringMeasurement(dev.Sampled) {
+		b.logger.Infof("%s: footprint on %s unmeasured: process stopped during load", b.name, dev.ID)
 		return 0
 	}
 	for _, d := range devs {
@@ -136,8 +154,23 @@ func (b *baseRouter) measureDelta(arb *Arbiter, dev Device, readyAt time.Time, t
 			return max(0, (d.TotalMB-d.FreeMB)-(dev.TotalMB-dev.FreeMB))
 		}
 	}
-	b.logger.Warnf("%s: footprint not measured: %s left the pool", b.name, dev.ID)
+	if parent.Err() == nil {
+		b.logger.Warnf("%s: footprint not measured: %s left the pool", b.name, dev.ID)
+	}
 	return 0
+}
+
+// Every process counts, including the target: an older baseline can include
+// its previous copy. Device filtering would miss a move because the arbiter
+// forgets the old device. A later load can measure again.
+func (b *baseRouter) stoppedDuringMeasurement(baseline time.Time) bool {
+	for _, p := range b.processes {
+		st := p.Status()
+		if st.State == process.StateStopping || (!st.StoppedAt.IsZero() && !st.StoppedAt.Before(baseline)) {
+			return true
+		}
+	}
+	return false
 }
 
 // freshPool reads the pool until the devices named by only (all when empty)

@@ -218,7 +218,7 @@ func (s *FIFO) OnServeDone(ev ServeDoneEvent) {
 
 // OnUnload reconciles router-owned state with the impending Stop, performs the
 // Stop (synchronously, via Effects) so callers of Unload remain blocked until
-// each targeted process has exited, then drains the queue.
+// each targeted swap has ended and process has exited, then drains the queue.
 func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	unloadErr := fmt.Errorf("%s: model unloaded", s.name)
 
@@ -228,8 +228,8 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	}
 
 	// Release waiters of any in-flight swap whose target is being unloaded.
-	// The swap goroutine itself is left to finish on its own; when its
-	// SwapDone arrives, OnSwapDone will find no entry in active and drop it.
+	// StopProcesses below cancels and joins the swap before stopping the
+	// process, so no late SwapDone can reach a later swap of the same model.
 	for id := range targetSet {
 		sw, ok := s.active[id]
 		if !ok {
@@ -346,9 +346,13 @@ func reqDone(req HandlerReq) <-chan struct{} {
 	return req.Ctx.Done()
 }
 
+// release returns one reserved concurrency slot. A release without a
+// reservation is a bookkeeping bug: it is logged and leaves the count at zero,
+// so it neither raises the model's limit nor takes the proxy down.
 func (s *FIFO) release(modelID string) {
 	if s.reserved[modelID] <= 0 {
-		panic(fmt.Sprintf("%s: release without reservation for model %s", s.name, modelID))
+		s.logger.Errorf("%s: release without reservation for model %s", s.name, modelID)
+		return
 	}
 	s.reserved[modelID]--
 	if s.reserved[modelID] == 0 {

@@ -45,7 +45,9 @@ The setting defaults to `false`; with it off nothing changes.
    The variable is added after the model's own `env`, so it wins over a
    `CUDA_VISIBLE_DEVICES` you set there.
 4. When the model is ready it measures how much memory the device gained and
-   remembers it as the model's footprint.
+   remembers the largest growth observed as the model's footprint. A process
+   stopping during that measurement makes it unreliable, so that load adds no
+   new footprint; an earlier measurement remains in use.
 
 ## What goes wrong
 

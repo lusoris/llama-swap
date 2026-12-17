@@ -37,6 +37,7 @@ type fakeProcess struct {
 	mu          sync.Mutex
 	state       process.ProcessState
 	readySince  time.Time
+	stoppedAt   time.Time
 	readyCh     chan struct{}
 	stopCh      chan struct{}
 	runStarted  chan struct{} // closed on the first Run/EnsureReady call that starts
@@ -111,6 +112,9 @@ func (f *fakeProcess) setState(s process.ProcessState) {
 }
 
 func (f *fakeProcess) setStateLocked(s process.ProcessState) {
+	if s == process.StateStopped && f.state != process.StateStopped {
+		f.stoppedAt = time.Now()
+	}
 	if s != process.StateReady {
 		f.readySince = time.Time{}
 	} else if f.state != process.StateReady {
@@ -146,7 +150,7 @@ func (f *fakeProcess) State() process.ProcessState {
 func (f *fakeProcess) Status() process.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return process.Status{State: f.state, ReadySince: f.readySince}
+	return process.Status{State: f.state, ReadySince: f.readySince, StoppedAt: f.stoppedAt}
 }
 
 func (f *fakeProcess) markReady() { f.setState(process.StateReady) }

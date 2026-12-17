@@ -87,8 +87,9 @@ type Effects interface {
 	// whether the caller was still there to receive it. The scheduler bumps
 	// its in-flight count only when this returns true.
 	GrantServe(req HandlerReq, modelID string) bool
-	// StopProcesses stops the named processes in parallel and blocks until all
-	// have stopped. Unknown IDs are skipped.
+	// StopProcesses cancels and joins accepted swaps for the named IDs, then
+	// stops those processes in parallel and blocks until all have stopped.
+	// Unknown IDs are skipped.
 	StopProcesses(timeout time.Duration, ids []string)
 }
 

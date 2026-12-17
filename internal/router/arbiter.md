@@ -42,7 +42,11 @@ A model's memory need is learned, not declared:
 
 - After a load reaches `ready`, the arbiter records the measured used-memory
   delta on the device it chose. The footprint is keyed by model only, not by
-  device, and keeps the largest delta seen.
+  device, and keeps the largest delta seen. A stop during the measurement
+  invalidates that delta, including a stop of the target's previous copy.
+  The earlier recorded footprint remains. All router processes are checked:
+  the arbiter forgets the old device when a model moves, so filtering by the
+  placed device could miss a concurrent free. A later load can measure again.
 - A model with no recorded footprint is placed on the device with the most
   measured free memory. Nothing else is co-placed there until a reading
   sampled after ready accounts for its memory. Known footprints are
@@ -108,6 +112,11 @@ Every response carries `"api": "arbiter/v1"`.
 
 - `doSwap` asks `Place` for the device and passes `VisibilityEnv` of it to
   the process start for that one start. The model's `cmd` stays device-free.
+- The run loop keeps one cancellable swap handle per model. Unload cancels and
+  joins its accepted swap before stopping that model; a cancelled swap cannot
+  report `SwapDone` to a later attempt. At most one attempt per model exists,
+  so a reservation keyed by model is safe. Cancellation before ready releases
+  that reservation.
 - `VisibilityEnv` names one device for certain or fails closed with
   `ErrUnknownVendor`:
   - NVIDIA: `CUDA_VISIBLE_DEVICES=<nvidia-smi UUID>`.

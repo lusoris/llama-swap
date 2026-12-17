@@ -136,6 +136,8 @@ func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) {
 
 // PlaceWithDevices uses the exact reading selected by the caller. A settled
 // reservation counts only for readings sampled before its load was ready.
+// One key per model is safe: the run loop joins a cancelled attempt before
+// accepting another attempt for that model.
 func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

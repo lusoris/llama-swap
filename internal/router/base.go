@@ -27,6 +27,11 @@ type unloadReq struct {
 	respond chan struct{}
 }
 
+type swapHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // baseRouter owns the channels, run-loop, and process machinery shared by every
 // concrete router. Concrete routers embed *baseRouter and supply a
 // scheduler.Swapper describing how eviction sets are decided. baseRouter
@@ -37,6 +42,8 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
+	// swapHandles is owned by run(). A later swap replaces the finished handle.
+	swapHandles map[string]swapHandle
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
 	// and ServeHTTP to stop granting and reject callers. It is deliberately
@@ -90,6 +97,7 @@ func newBaseRouter(
 		name:        name,
 		config:      conf,
 		processes:   processes,
+		swapHandles: make(map[string]swapHandle, len(processes)),
 		logger:      logger,
 		shutdownCtx: shutdownCtx,
 		shutdownFn:  shutdownFn,
@@ -186,7 +194,14 @@ func (b *baseRouter) ModelState(modelID string) (process.ProcessState, bool) {
 
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
 func (b *baseRouter) StartSwap(modelID string, evict []string) {
-	go b.doSwap(modelID, evict)
+	ctx, cancel := context.WithCancel(b.shutdownCtx)
+	h := swapHandle{cancel: cancel, done: make(chan struct{})}
+	b.swapHandles[modelID] = h
+	go func() {
+		defer close(h.done)
+		defer cancel()
+		b.doSwap(ctx, modelID, evict)
+	}()
 }
 
 // GrantError implements scheduler.Effects.
@@ -206,9 +221,20 @@ func (b *baseRouter) GrantServe(req scheduler.HandlerReq, modelID string) bool {
 	return b.grant(req, scheduler.HandlerResp{HandleFunc: b.trackedServe(modelID, p)})
 }
 
-// StopProcesses implements scheduler.Effects, stopping the named processes in
-// parallel and blocking until all have stopped.
+// StopProcesses cancels and joins accepted swaps before stopping the named
+// processes in parallel. The run loop owns swapHandles and calls this method.
 func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
+	for _, id := range ids {
+		if h, ok := b.swapHandles[id]; ok {
+			h.cancel()
+		}
+	}
+	for _, id := range ids {
+		if h, ok := b.swapHandles[id]; ok {
+			<-h.done
+			delete(b.swapHandles, id)
+		}
+	}
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		p, ok := b.processes[id]
@@ -248,20 +274,39 @@ func (b *baseRouter) trackedServe(modelID string, p process.Process) http.Handle
 	}
 }
 
-func (b *baseRouter) doSwap(modelID string, toStop []string) {
-	timeout := b.healthCheckTimeout()
-
+// evict stops the named processes in parallel. It reports false as soon as
+// ctx is cancelled, without waiting: the stops then finish on their own, so an
+// unload of the swap's target is not held up by the models it was evicting.
+func (b *baseRouter) evict(ctx context.Context, toStop []string, timeout time.Duration) bool {
 	var wg sync.WaitGroup
 	for _, mID := range toStop {
 		wg.Add(1)
 		go func(p process.Process, id string) {
 			defer wg.Done()
-			if err := p.Stop(timeout); err != nil {
+			if err := p.Stop(timeout); err != nil && ctx.Err() == nil {
 				b.logger.Warnf("%s: stopping %s failed: %v", b.name, id, err)
 			}
 		}(b.processes[mID], mID)
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	return ctx.Err() == nil
+}
+
+// doSwap evicts toStop, starts modelID and reports the result. Cancelling ctx
+// ends it at once: no start follows and no SwapDone is sent.
+func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string) {
+	timeout := b.healthCheckTimeout()
+	if !b.evict(ctx, toStop, timeout) {
+		return
+	}
 
 	var err error
 	if arb := b.placement.Load(); arb != nil {
@@ -269,14 +314,17 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 		if len(toStop) > 0 {
 			stoppedAt = time.Now()
 		}
-		err = b.placedStart(arb, modelID, timeout, stoppedAt)
+		err = b.placedStart(ctx, arb, modelID, timeout, stoppedAt)
 	} else {
-		err = b.ensureReady(modelID, timeout, nil)
+		err = b.ensureReady(ctx, modelID, timeout, nil)
 	}
 
+	// The run loop is the only receiver, and it sits in StopProcesses while it
+	// joins a cancelled attempt: such an attempt always leaves through ctx and
+	// never reports into a later swap of the same model.
 	select {
 	case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err}:
-	case <-b.shutdownCtx.Done():
+	case <-ctx.Done():
 	}
 }
 
@@ -288,10 +336,13 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 // a TTL unload landing in that window used to leave the swap waiting on a
 // process nobody was ever going to start (issue #946). EnsureReady makes
 // the same decision inside the process, where the state is owned.
-func (b *baseRouter) ensureReady(modelID string, timeout time.Duration, env []string) error {
-	err := b.processes[modelID].EnsureReadyWithEnv(b.shutdownCtx, timeout, env)
-	if err != nil && b.shutdownCtx.Err() == nil {
-		// Quiet during shutdown: every in-flight swap fails at once there, and
+func (b *baseRouter) ensureReady(ctx context.Context, modelID string, timeout time.Duration, env []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := b.processes[modelID].EnsureReadyWithEnv(ctx, timeout, env)
+	if err != nil && ctx.Err() == nil {
+		// Quiet during shutdown and unload: a cancelled swap fails there, and
 		// that is expected rather than worth a warning per model.
 		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
 	}

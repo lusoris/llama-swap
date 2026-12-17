@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,7 +61,7 @@ func newPlacementBase(t *testing.T, procs map[string]process.Process, arb *Arbit
 // swap runs doSwap and returns the SwapDone it sent.
 func swap(t *testing.T, b *baseRouter, model string, toStop ...string) scheduler.SwapDone {
 	t.Helper()
-	go b.doSwap(model, toStop)
+	go b.doSwap(b.shutdownCtx, model, toStop)
 	select {
 	case ev := <-b.swapDoneCh:
 		return ev
@@ -74,6 +75,53 @@ func readyFake(id string) *fakeProcess {
 	f := newFakeProcess(id)
 	f.autoReady = true
 	return f
+}
+
+func placementRunBase(t *testing.T, procs map[string]process.Process, planner scheduler.Swapper, arb *Arbiter) *baseRouter {
+	t.Helper()
+	b := newTestBase(t, procs, planner)
+	b.placementPoll = time.Millisecond
+	b.SetPlacement(arb)
+	return b
+}
+
+func serveAsync(b *baseRouter, model string) <-chan int {
+	result := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, newRequest(model))
+		result <- w.Code
+	}()
+	return result
+}
+
+func waitCode(t *testing.T, result <-chan int) int {
+	t.Helper()
+	select {
+	case code := <-result:
+		return code
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not finish")
+		return 0
+	}
+}
+
+func unloadAsync(b *baseRouter, model string) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		b.Unload(time.Second, model)
+		close(done)
+	}()
+	return done
+}
+
+func waitDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation did not finish")
+	}
 }
 
 var (
@@ -344,6 +392,149 @@ func TestRouter_Placement_EnvDoesNotOutliveTheSwap(t *testing.T) {
 	b.SetPlacement(nil)
 	require.NoError(t, swap(t, b, "m").Err)
 	assert.Equal(t, [][]string{nil}, m.consumedStartEnvs(), "stale placement env leaked into a later start")
+}
+
+// startCtxProcess records whether a start request carried a deadline.
+type startCtxProcess struct {
+	*fakeProcess
+	hadDeadline atomic.Bool
+}
+
+func (p *startCtxProcess) EnsureReadyWithEnv(ctx context.Context, timeout time.Duration, env []string) error {
+	_, ok := ctx.Deadline()
+	p.hadDeadline.Store(ok)
+	return p.fakeProcess.EnsureReadyWithEnv(ctx, timeout, env)
+}
+
+// The process extends its start deadline while the model reports loading
+// progress; placement must not put a fixed deadline on top.
+func TestRouter_Placement_StartHasNoFixedDeadline(t *testing.T) {
+	m := &startCtxProcess{fakeProcess: readyFake("m")}
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
+	require.NoError(t, swap(t, b, "m").Err)
+	assert.False(t, m.hadDeadline.Load())
+}
+
+func TestRouter_UnloadCancelsFreshReadingWait(t *testing.T) {
+	m := readyFake("m")
+	old := readyFake("old")
+	old.setState(process.StateReady)
+	firstProbe := make(chan struct{})
+	var fresh atomic.Bool
+	var once sync.Once
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		once.Do(func() { close(firstProbe) })
+		d := nvidiaA
+		if fresh.Load() {
+			d.Sampled = time.Now()
+		} else {
+			d.Sampled = time.Now().Add(-time.Hour)
+		}
+		return []Device{d}, nil
+	}}
+	arb := NewArbiter(probe)
+	b := placementRunBase(t, map[string]process.Process{"m": m, "old": old},
+		&stubPlanner{evict: map[string][]string{"m": {"old"}}}, arb)
+	first := serveAsync(b, "m")
+	waitDone(t, firstProbe)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Zero(t, m.runCalls.Load())
+	arb.mu.Lock()
+	assert.Empty(t, arb.reservations)
+	arb.mu.Unlock()
+	fresh.Store(true)
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "m")))
+	assert.Equal(t, int32(1), m.runCalls.Load())
+	assert.Equal(t, int32(1), m.serveCalls.Load())
+	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+func TestRouter_UnloadJoinsBlockedStart(t *testing.T) {
+	m := newFakeProcess("m")
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	first := serveAsync(b, "m")
+	waitDone(t, m.runStarted)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Equal(t, process.StateStopped, m.State())
+	assert.Empty(t, b.swapHandles)
+	arb.mu.Lock()
+	assert.Empty(t, arb.reservations)
+	arb.mu.Unlock()
+	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+func TestRouter_UnloadReturnsWhileEvictionStopBlocked(t *testing.T) {
+	m, old := readyFake("m"), readyFake("old")
+	old.setState(process.StateReady)
+	old.stopBlock = make(chan struct{})
+	defer close(old.stopBlock)
+	b := placementRunBase(t, map[string]process.Process{"m": m, "old": old},
+		&stubPlanner{evict: map[string][]string{"m": {"old"}}}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
+	first := serveAsync(b, "m")
+	waitDone(t, old.stopStarted)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Zero(t, m.runCalls.Load())
+	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+func TestRouter_CancelledSwapCannotCompleteNextAttempt(t *testing.T) {
+	m := newFakeProcess("m")
+	b := newTestBase(t, map[string]process.Process{"m": m}, &stubPlanner{})
+	first := serveAsync(b, "m")
+	waitDone(t, m.runStarted)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Empty(t, b.swapHandles)
+	m.mu.Lock()
+	m.runStarted = make(chan struct{})
+	m.ensureAsked = make(chan struct{})
+	m.mu.Unlock()
+	second := serveAsync(b, "m")
+	waitDone(t, m.runStarted)
+	m.markReady()
+	assert.Equal(t, 200, waitCode(t, second))
+	assert.NotEqual(t, 200, waitCode(t, first))
+	assert.Equal(t, int32(1), m.serveCalls.Load())
+	assert.Equal(t, int32(2), m.runCalls.Load())
+}
+
+func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
+	nothing := func(_, _ *fakeProcess) {}
+	stopOther := func(_, other *fakeProcess) { other.setState(process.StateStopped) }
+	for _, tc := range []struct {
+		name   string
+		before func(m, other *fakeProcess) // before the baseline sample
+		during func(m, other *fakeProcess) // after it
+		prior  int
+		want   int
+	}{
+		{"other stopped", nothing, stopOther, 0, 0},
+		{"other stopping", nothing, func(_, other *fakeProcess) { other.setState(process.StateStopping) }, 0, 0},
+		{"target old copy stopped", func(m, _ *fakeProcess) { m.markReady() },
+			func(m, _ *fakeProcess) { m.setState(process.StateStopped) }, 0, 0},
+		{"earlier footprint kept", nothing, stopOther, 9000, 9000},
+		{"stop before baseline", stopOther, nothing, 0, 7000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, other := readyFake("m"), readyFake("other")
+			other.markReady()
+			b := newPlacementBase(t, map[string]process.Process{"m": m, "other": other}, nil)
+			tc.before(m, other)
+			baseline := nvidiaA
+			baseline.Sampled = time.Now()
+			tc.during(m, other)
+
+			used := nvidiaA
+			used.FreeMB -= 7000
+			arb := NewArbiter(&funcProbe{fn: staticPool(used)})
+			arb.Loaded("m", baseline.ID, tc.prior, time.Now())
+			delta := b.measureDelta(t.Context(), arb, baseline, time.Now(), time.Second)
+			arb.Loaded("m", baseline.ID, delta, time.Now())
+			pl, err := arb.PlaceWithDevices([]Device{nvidiaA}, "m")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, pl.NeedMB)
+		})
+	}
 }
 
 func TestRouter_VisibilityEnv(t *testing.T) {

@@ -318,8 +318,8 @@ Method by method, as implemented in `base.go`:
   in-flight contract above). This is the one `Effects` method whose return value
   carries state-machine significance.
 
-- **`StopProcesses(timeout, ids)`** — stop processes in parallel and **block**
-  until all have stopped. Used by `OnUnload` so an admin `Unload` call can
+- **`StopProcesses(timeout, ids)`** — cancel and join each named swap, then stop
+  processes in parallel and **block** until all have stopped. Used by `OnUnload` so an admin `Unload` call can
   guarantee the process is dead by the time it returns. (Note `StartSwap` is
   async but `StopProcesses` is sync — the difference is deliberate and tied to
   the caller's expectations.)
@@ -389,7 +389,7 @@ What each method must do:
 
 - **`OnServeDone(ev)`** — decrement the model's in-flight count; when it hits zero, re-examine the queue. Do **not** clear in-flight counts by hand; the handlers post their own `ServeDoneEvent`s on return.
 
-- **`OnUnload(targets, timeout)`** — error out any waiters or queued requests for the unloaded models, call `Effects.StopProcesses` (synchronously — the admin caller relies on the process being dead afterwards), then re-examine the queue.
+- **`OnUnload(targets, timeout)`** — error out any waiters or queued requests for the unloaded models, call `Effects.StopProcesses` (synchronously — the admin caller relies on the swap having ended and the process being dead afterwards), then re-examine the queue.
 
 - **`OnShutdown(err)`** — error out every waiter you still hold (active swap waiters and queued requests). Don't touch processes; teardown is `baseRouter`'s job.
 
