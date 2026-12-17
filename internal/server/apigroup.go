@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -180,7 +182,7 @@ func (s *Server) handleAPIUnloadAll(w http.ResponseWriter, r *http.Request) {
 // handleAPIUnloadModel stops a single named local process.
 func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 	requested := strings.TrimPrefix(r.PathValue("model"), "/")
-	realName, found := s.cfg.RealModelName(requested)
+	modelCfg, realName, found := s.cfg.FindConfig(requested)
 	if !found {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "model not found")
 		return
@@ -189,9 +191,41 @@ func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 		return
 	}
-	s.local.Unload(0, realName)
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid query")
+		return
+	}
+	timeout, err := parseUnloadTimeout(query["timeout"], modelCfg.UnloadTimeout)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.local.Unload(timeout, realName)
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))
+}
+
+// maxUnloadTimeoutSeconds is the largest whole-second timeout that fits in a
+// time.Duration; larger values would overflow the conversion.
+const maxUnloadTimeoutSeconds = int64(math.MaxInt64 / time.Second)
+
+// parseUnloadTimeout validates the optional "timeout" query values of the
+// model unload route. No value yields 0 (use the configured unloadTimeout);
+// otherwise exactly one base-10 integer in [1, maxSeconds] is required.
+func parseUnloadTimeout(values []string, maxSeconds int) (time.Duration, error) {
+	if len(values) == 0 {
+		return 0, nil
+	}
+	invalid := fmt.Errorf("timeout must be a single whole number of seconds from 1 to %d", maxSeconds)
+	if len(values) != 1 {
+		return 0, invalid
+	}
+	n, err := strconv.Atoi(values[0])
+	if err != nil || n < 1 || n > maxSeconds || int64(n) > maxUnloadTimeoutSeconds {
+		return 0, invalid
+	}
+	return time.Duration(n) * time.Second, nil
 }
 
 // handleAPIActivity serves paginated activity table rows.
@@ -265,6 +299,72 @@ func parseActivityID(r *http.Request, param string) (int, error) {
 	return id, nil
 }
 
+func activityTimeRange(r *http.Request) (time.Time, time.Time, error) {
+	start, err := parseActivityTime(r, "start")
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	end, err := parseActivityTime(r, "end")
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	if !start.IsZero() && !end.IsZero() && start.After(end) {
+		return time.Time{}, time.Time{}, fmt.Errorf("start must be before end")
+	}
+	return start, end, nil
+}
+
+func activityIDRange(r *http.Request) (int, int, error) {
+	minID, err := parseActivityID(r, "min_id")
+	if err != nil {
+		return 0, 0, err
+	}
+	maxID, err := parseActivityID(r, "max_id")
+	if err != nil {
+		return 0, 0, err
+	}
+	if minID > 0 && maxID > 0 && minID > maxID {
+		return 0, 0, fmt.Errorf("min_id must be <= max_id")
+	}
+	return minID, maxID, nil
+}
+
+func applyActivityPaging(r *http.Request, query *store.ActivityQuery) error {
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		limit, err := parseActivityLimit(raw)
+		if err != nil {
+			return err
+		}
+		query.Limit = limit
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+		page, err := strconv.Atoi(raw)
+		if err != nil || page < 1 {
+			return fmt.Errorf("page must be >= 1")
+		}
+		query.Page = page
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("sort")); raw != "" {
+		if !store.ValidActivitySortKey(raw) {
+			return fmt.Errorf("invalid sort column")
+		}
+		query.Sort = raw
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("order")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "asc", "desc":
+			query.Order = strings.ToLower(raw)
+		default:
+			return fmt.Errorf("order must be asc or desc")
+		}
+	}
+
+	return nil
+}
+
 func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 	const defaultLimit = 25
 	query := store.ActivityQuery{
@@ -281,62 +381,17 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 		}
 	}
 
-	start, err := parseActivityTime(r, "start")
+	var err error
+	query.Start, query.End, err = activityTimeRange(r)
 	if err != nil {
 		return store.ActivityQuery{}, err
 	}
-	end, err := parseActivityTime(r, "end")
+	query.MinID, query.MaxID, err = activityIDRange(r)
 	if err != nil {
 		return store.ActivityQuery{}, err
 	}
-	if !start.IsZero() && !end.IsZero() && start.After(end) {
-		return store.ActivityQuery{}, fmt.Errorf("start must be before end")
-	}
-	query.Start, query.End = start, end
-
-	minID, err := parseActivityID(r, "min_id")
-	if err != nil {
+	if err := applyActivityPaging(r, &query); err != nil {
 		return store.ActivityQuery{}, err
-	}
-	maxID, err := parseActivityID(r, "max_id")
-	if err != nil {
-		return store.ActivityQuery{}, err
-	}
-	if minID > 0 && maxID > 0 && minID > maxID {
-		return store.ActivityQuery{}, fmt.Errorf("min_id must be <= max_id")
-	}
-	query.MinID, query.MaxID = minID, maxID
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		limit, err := parseActivityLimit(raw)
-		if err != nil {
-			return store.ActivityQuery{}, err
-		}
-		query.Limit = limit
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
-		page, err := strconv.Atoi(raw)
-		if err != nil || page < 1 {
-			return store.ActivityQuery{}, fmt.Errorf("page must be >= 1")
-		}
-		query.Page = page
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("sort")); raw != "" {
-		if !store.ValidActivitySortKey(raw) {
-			return store.ActivityQuery{}, fmt.Errorf("invalid sort column")
-		}
-		query.Sort = raw
-	}
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("order")); raw != "" {
-		switch strings.ToLower(raw) {
-		case "asc", "desc":
-			query.Order = strings.ToLower(raw)
-		default:
-			return store.ActivityQuery{}, fmt.Errorf("order must be asc or desc")
-		}
 	}
 
 	return query, nil
@@ -526,30 +581,33 @@ type messageEnvelope struct {
 	Data string      `json:"data"`
 }
 
-// serveSSE streams messages to the client as Server-Sent Events until the
-// client disconnects or the server shuts down. setup subscribes to the events
-// the stream carries, queues any initial payload with send, and returns a
-// function that unsubscribes. name identifies the handler in drop warnings.
-func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
+func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, msg messageEnvelope) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	// Build the frame as bytes: data is JSON from json.Marshal and the stream
+	// is text/event-stream with nosniff, so no HTML formatting is involved.
+	frame := make([]byte, 0, len(data)+len("event:message\ndata:\n\n"))
+	frame = append(frame, "event:message\ndata:"...)
+	frame = append(frame, data...)
+	frame = append(frame, "\n\n"...)
+	if _, err := w.Write(frame); err != nil { // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, Semgrep_go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- text/event-stream with nosniff, payload is json.Marshal output, no HTML
+		return
+	}
+	flusher.Flush()
+}
+
+func setSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// prevent nginx from buffering SSE
 	w.Header().Set("X-Accel-Buffering", "no")
+}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-
-	// internal/event already has a 50K event buffer
-	// a 1K message buffer should be enough, watch the logs for the warning that the sendBuffer is full
-	sendBuffer := make(chan messageEnvelope, 1024)
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-
+func (s *Server) sseSender(ctx context.Context, name string, sendBuffer chan messageEnvelope) (send func(messageEnvelope), flush func()) {
 	// Dropped messages are counted and reported at most once per interval.
 	// Logging every drop floods the logs because each warning becomes a log
 	// event that may be sent over this same buffer, which drops again.
@@ -561,46 +619,63 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 	reportCancelled := func(n int) {
 		s.logs.ProxyLogs.Warnf("%s send suppressed due to context done, %d messages suppressed", name, n)
 	}
-	// runs after setup's subscriptions are removed so any remaining counts
-	// are reported before the connection goes away
-	defer func() {
-		if n, ok := dropped.Flush(); ok {
-			reportDropped(n)
-		}
-		if n, ok := cancelled.Flush(); ok {
-			reportCancelled(n)
-		}
-	}()
 
-	send := func(msg messageEnvelope) {
-		select {
-		case sendBuffer <- msg:
-		case <-ctx.Done():
-			if n, ok := cancelled.Add(); ok {
-				reportCancelled(n)
+	return func(msg messageEnvelope) {
+			select {
+			case sendBuffer <- msg:
+			case <-ctx.Done():
+				if n, ok := cancelled.Add(); ok {
+					reportCancelled(n)
+				}
+			default:
+				if n, ok := dropped.Add(); ok {
+					reportDropped(n)
+				}
 			}
-		default:
-			if n, ok := dropped.Add(); ok {
+		}, func() {
+			// runs after setup's subscriptions are removed so any remaining counts
+			// are reported before the connection goes away
+			if n, ok := dropped.Flush(); ok {
 				reportDropped(n)
 			}
+			if n, ok := cancelled.Flush(); ok {
+				reportCancelled(n)
+			}
 		}
+}
+
+// serveSSE streams messages to the client as Server-Sent Events until the
+// client disconnects or the server shuts down. setup subscribes to the events
+// the stream carries, queues any initial payload with send, and returns a
+// function that unsubscribes. name identifies the handler in drop warnings.
+func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, setup func(send func(messageEnvelope)) (unsubscribe func())) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
+		return
 	}
+	setSSEHeaders(w)
+
+	// internal/event already has a 50K event buffer
+	// a 1K message buffer should be enough, watch the logs for the warning that the sendBuffer is full
+	sendBuffer := make(chan messageEnvelope, 1024)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	send, flush := s.sseSender(ctx, name, sendBuffer)
+	// runs after setup's subscriptions are removed so any remaining counts
+	// are reported before the connection goes away
+	defer flush()
 
 	defer setup(send)()
 
-	for {
+	for ctx.Err() == nil {
 		select {
-		case <-r.Context().Done():
-			return
+		case <-ctx.Done():
 		case <-s.shutdownCtx.Done():
 			return
 		case msg := <-sendBuffer:
-			data, err := json.Marshal(msg)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "event:message\ndata:%s\n\n", data)
-			flusher.Flush()
+			writeSSEMessage(w, flusher, msg)
 		}
 	}
 }
