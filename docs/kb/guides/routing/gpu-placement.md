@@ -46,9 +46,9 @@ The setting defaults to `false`; with it off nothing changes.
    `CUDA_VISIBLE_DEVICES` you set there.
 4. As soon as the model is ready it serves the waiting request. llama-swap then
    measures how much memory the device gained and remembers the largest growth
-   observed as the model's footprint. If another model starts, stops or
-   is unloaded meanwhile, the reading is unreliable and is dropped; an earlier measurement
-   remains in use.
+   observed as the model's footprint. If another model starts, stops or is
+   unloaded meanwhile, the reading is unreliable and is dropped; an earlier
+   measurement remains in use.
 
 ## What goes wrong
 
@@ -64,7 +64,9 @@ the model is not started, never started anywhere else:
   be used with placement: it could report ready before loading weights.
   Configure a health endpoint that reports ready after weights load.
 - **No device fits.** Every GPU has less free memory than the most the
-  model was measured using. Unload something or add a device.
+  model was measured using. Unload something or add a device. If the memory is
+  only held for another model that is still loading, the request waits for it,
+  at most `healthCheckTimeout`.
 - **Unknown vendor.** The collector did not say which vendor a GPU is. This
   is the case for Apple, Windows D3DKMT and LACT-reported GPUs; Windows
   `nvidia-smi` does report NVIDIA. Starts on unknown-vendor readings fail

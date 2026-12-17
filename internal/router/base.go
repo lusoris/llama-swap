@@ -371,7 +371,7 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string
 	if err != nil || measurement == nil || ctx.Err() != nil {
 		return
 	}
-	delta := b.measureDelta(ctx, measurement.arb, measurement.dev, measurement.readyAt, timeout)
+	delta := b.measureDelta(ctx, measurement.arb, modelID, measurement.dev, measurement.readyAt, timeout)
 	if ctx.Err() == nil {
 		measurement.arb.Loaded(modelID, measurement.dev.ID, delta, measurement.readyAt)
 	}

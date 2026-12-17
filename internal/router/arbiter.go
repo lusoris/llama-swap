@@ -22,6 +22,9 @@ var (
 	ErrProbe = errors.New("arbiter: accelerator memory unreadable")
 	// ErrNoFit means no measured device has room for the model's footprint.
 	ErrNoFit = errors.New("arbiter: no device fits")
+	// ErrReserved is the passing case of ErrNoFit: a device has the memory, but
+	// another start holds it until that load fails or a newer reading shows it.
+	ErrReserved = fmt.Errorf("%w: memory held for another start", ErrNoFit)
 	// ErrUnknownModel means no local process serves the model.
 	ErrUnknownModel = errors.New("arbiter: unknown model")
 )
@@ -143,12 +146,29 @@ func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, erro
 	defer a.mu.Unlock()
 	delete(a.reservations, model)
 	need := a.footprints[model]
-	var best *Device
+	best, held := a.pick(devs, model, need)
+	if best == nil {
+		cause := ErrNoFit
+		if held {
+			cause = ErrReserved
+		}
+		return Placement{}, fmt.Errorf("%w: %s needs %d MB", cause, model, need)
+	}
+	a.reservations[model] = reservation{device: best.ID, needMB: need}
+	return Placement{Model: model, Device: best.ID, NeedMB: need}, nil
+}
+
+// pick returns the device with the most effective free memory that fits need,
+// or nil. held reports that a device would fit without the reservations of
+// other models. Callers hold a.mu.
+func (a *Arbiter) pick(devs []Device, model string, need int) (best *Device, held bool) {
+	fits := func(free int) bool { return free > 0 && free >= need }
 	bestFree := 0
 	for i := range devs {
 		d := &devs[i]
 		free, fenced := a.effectiveFree(d, model)
-		if fenced || free < need || free <= 0 {
+		if fenced || !fits(free) {
+			held = held || fits(d.FreeMB)
 			continue
 		}
 		if best == nil || free > bestFree || (free == bestFree && d.ID < best.ID) {
@@ -156,11 +176,7 @@ func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, erro
 			bestFree = free
 		}
 	}
-	if best == nil {
-		return Placement{}, fmt.Errorf("%w: %s needs %d MB", ErrNoFit, model, need)
-	}
-	a.reservations[model] = reservation{device: best.ID, needMB: need}
-	return Placement{Model: model, Device: best.ID, NeedMB: need}, nil
+	return best, held
 }
 
 func (a *Arbiter) effectiveFree(d *Device, model string) (int, bool) {

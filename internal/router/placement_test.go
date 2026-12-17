@@ -205,12 +205,15 @@ func TestRouter_Placement_NoFitFailsClosed(t *testing.T) {
 	m := readyFake("m")
 	full := nvidiaA
 	full.FreeMB = 100
-	arb := NewArbiter(&funcProbe{fn: staticPool(full)})
+	probe := &funcProbe{fn: staticPool(full)}
+	arb := NewArbiter(probe)
 	arb.Loaded("m", full.ID, 8000, time.Now())
 	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
 
 	ev := swap(t, b, "m")
 	assert.ErrorIs(t, ev.Err, ErrNoFit)
+	assert.NotErrorIs(t, ev.Err, ErrReserved)
+	assert.Equal(t, int32(1), probe.calls.Load(), "a final refusal is not retried")
 	assert.Zero(t, m.runCalls.Load(), "process must not start")
 }
 
@@ -526,6 +529,39 @@ func TestRouter_Placement_ServesBeforeFootprintReading(t *testing.T) {
 	assert.Zero(t, footprintOf(arb, "m"))
 }
 
+// Memory held for a model that is still loading is a wait, not a failure.
+func TestRouter_Placement_WaitsForOtherStart(t *testing.T) {
+	loading, next := newFakeProcess("loading"), readyFake("next")
+	polled := make(chan struct{})
+	var polls atomic.Int32
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		if loading.State() == process.StateStarting && polls.Add(1) == 3 {
+			close(polled)
+		}
+		return staticPool(nvidiaA)()
+	}}
+	b := placementRunBase(t, map[string]process.Process{"loading": loading, "next": next}, &stubPlanner{}, NewArbiter(probe))
+	first := serveAsync(b, "loading")
+	waitDone(t, loading.runStarted)
+	second := serveAsync(b, "next")
+	waitDone(t, polled)
+	assert.Zero(t, next.runCalls.Load(), "the device is held for the loading model")
+	loading.markReady()
+	assert.Equal(t, 200, waitCode(t, first))
+	assert.Equal(t, 200, waitCode(t, second))
+}
+
+func TestRouter_Placement_WaitForOtherStartIsBounded(t *testing.T) {
+	m := readyFake("m")
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	_, err := arb.Place(t.Context(), "other")
+	require.NoError(t, err)
+	b := newPlacementBase(t, map[string]process.Process{"m": m}, arb)
+	b.config.HealthCheckTimeout = 1
+	assert.ErrorIs(t, swap(t, b, "m").Err, ErrNoFit)
+	assert.Zero(t, m.runCalls.Load())
+}
+
 func TestRouter_Placement_UnloadCancelsMeasurement(t *testing.T) {
 	m := readyFake("m")
 	entered := make(chan struct{})
@@ -709,6 +745,8 @@ func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
 		want   int
 	}{
 		{"other stopped", nothing, stopOther, 0, 0},
+		{"other ready since", stopOther, func(_, other *fakeProcess) { other.markReady() }, 0, 0},
+		{"target ready since", nothing, func(m, _ *fakeProcess) { m.markReady() }, 0, 7000},
 		{"other starting", stopOther, func(_, other *fakeProcess) { other.setState(process.StateStarting) }, 0, 0},
 		{"other stopping", nothing, func(_, other *fakeProcess) { other.setState(process.StateStopping) }, 0, 0},
 		{"target old copy stopped", func(m, _ *fakeProcess) { m.markReady() },
@@ -729,7 +767,7 @@ func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
 			used.FreeMB -= 7000
 			arb := NewArbiter(&funcProbe{fn: staticPool(used)})
 			arb.Loaded("m", baseline.ID, tc.prior, time.Now())
-			delta := b.measureDelta(t.Context(), arb, baseline, time.Now(), time.Second)
+			delta := b.measureDelta(t.Context(), arb, "m", baseline, time.Now(), time.Second)
 			arb.Loaded("m", baseline.ID, delta, time.Now())
 			pl, err := arb.PlaceWithDevices([]Device{nvidiaA}, "m")
 			require.NoError(t, err)

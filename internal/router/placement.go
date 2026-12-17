@@ -89,11 +89,7 @@ func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID s
 		}
 	}
 
-	devs, err := b.freshPool(ctx, arb, stoppedAt, "")
-	if err != nil {
-		return nil, fmt.Errorf("placing %s: %w", modelID, err)
-	}
-	pl, err := arb.PlaceWithDevices(devs, modelID)
+	devs, pl, err := b.placeWhenFree(ctx, arb, modelID, stoppedAt)
 	if err != nil {
 		return nil, fmt.Errorf("placing %s: %w", modelID, err)
 	}
@@ -122,6 +118,45 @@ func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID s
 	return &placementMeasurement{arb: arb, dev: dev, readyAt: readyAt}, nil
 }
 
+// placeWhenFree places modelID on a reading taken after stoppedAt. While
+// another start holds the memory it needs, it tries again with later readings
+// until ctx ends. Any other refusal is final.
+func (b *baseRouter) placeWhenFree(ctx context.Context, arb *Arbiter, modelID string, stoppedAt time.Time) ([]Device, Placement, error) {
+	poll, limit := b.pollBudget(ctx)
+	err := error(ErrReserved)
+	for i := 0; i < limit; i++ {
+		devs, probeErr := b.freshPool(ctx, arb, stoppedAt, "")
+		if probeErr != nil {
+			return nil, Placement{}, probeErr
+		}
+		var pl Placement
+		pl, err = arb.PlaceWithDevices(devs, modelID)
+		if !errors.Is(err, ErrReserved) {
+			return devs, pl, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, Placement{}, err
+		case <-time.After(poll):
+		}
+	}
+	return nil, Placement{}, err
+}
+
+// pollBudget returns the wait between readings and how many fit before ctx's
+// deadline; without a deadline that is one.
+func (b *baseRouter) pollBudget(ctx context.Context) (time.Duration, int) {
+	poll := b.placementPoll
+	if poll <= 0 {
+		poll = defaultPlacementPoll
+	}
+	limit := 1
+	if dl, ok := ctx.Deadline(); ok {
+		limit += int(time.Until(dl)/poll) + 1
+	}
+	return poll, limit
+}
+
 // placedDevice finds the placed device in the reading and builds its env.
 func placedDevice(devs []Device, pl Placement) (Device, []string, error) {
 	for _, d := range devs {
@@ -137,7 +172,7 @@ func placedDevice(devs []Device, pl Placement) (Device, []string, error) {
 // measureDelta returns how much memory on dev grew since the baseline, read
 // from a sample taken after the model was ready. A reading that cannot be
 // taken is logged and counts as 0 (unmeasured), never as a guess.
-func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Device, readyAt time.Time, timeout time.Duration) int {
+func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, modelID string, dev Device, readyAt time.Time, timeout time.Duration) int {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	devs, err := b.freshPool(ctx, arb, readyAt, dev.ID)
@@ -148,7 +183,7 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
 		return 0
 	}
-	if b.unsettledSince(dev.Sampled) {
+	if b.unsettledSince(modelID, dev.Sampled) {
 		b.logger.Infof("%s: footprint on %s unmeasured: another start or a stop overlapped the load", b.name, dev.ID)
 		return 0
 	}
@@ -162,17 +197,18 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 }
 
 // unsettledSince reports whether a process may have freed or taken device
-// memory since the baseline sample, other than the one measured. Only ready
-// processes, and those that stopped before the baseline, are settled. Starting
-// is not: a start that fails or is aborted frees its memory before it reports
-// stopped. Every process counts, including the target, whose previous copy an
-// older baseline can include. Device filtering would miss a move because the
+// memory since the baseline sample, apart from the load of target itself. Only
+// processes that were ready, or stopped, before the baseline are settled.
+// Starting is not: a start that fails or is aborted frees its memory before it
+// reports stopped. The stop of target's previous copy counts, because an older
+// baseline can include it. Device filtering would miss a move because the
 // arbiter forgets the old device. A later load can measure again.
-func (b *baseRouter) unsettledSince(baseline time.Time) bool {
-	for _, p := range b.processes {
+func (b *baseRouter) unsettledSince(target string, baseline time.Time) bool {
+	since := func(t time.Time) bool { return !t.IsZero() && !t.Before(baseline) }
+	for id, p := range b.processes {
 		st := p.Status()
 		settled := st.State == process.StateReady || st.State == process.StateStopped
-		if !settled || (!st.StoppedAt.IsZero() && !st.StoppedAt.Before(baseline)) {
+		if !settled || since(st.StoppedAt) || (id != target && since(st.ReadySince)) {
 			return true
 		}
 	}
@@ -183,14 +219,7 @@ func (b *baseRouter) unsettledSince(baseline time.Time) bool {
 // were sampled after notBefore; a zero notBefore takes the first reading. The
 // wait is bounded by ctx and by a poll count derived from it.
 func (b *baseRouter) freshPool(ctx context.Context, arb *Arbiter, notBefore time.Time, only string) ([]Device, error) {
-	poll := b.placementPoll
-	if poll <= 0 {
-		poll = defaultPlacementPoll
-	}
-	limit := 1
-	if dl, ok := ctx.Deadline(); ok {
-		limit += int(time.Until(dl)/poll) + 1
-	}
+	poll, limit := b.pollBudget(ctx)
 	var lastProbe error
 	for i := 0; i < limit; i++ {
 		devs, err := arb.Pool(ctx)

@@ -46,8 +46,9 @@ A model's memory need is learned, not declared:
   measured used-memory delta on the device it chose. The footprint is keyed by model only, not by
   device, and keeps the largest delta seen. A stop during the measurement
   invalidates that delta, including a stop of the target's previous copy. So
-  does another process that is starting when the reading is taken: an aborted
-  start frees its memory before it reports stopped.
+  does another process that became ready after the baseline, or is starting
+  when the reading is taken: an aborted start frees its memory before it
+  reports stopped.
   The earlier recorded footprint remains. Cancellation during measurement
   records nothing and logs nothing. All router processes are checked:
   the arbiter forgets the old device when a model moves, so filtering by the
@@ -92,7 +93,7 @@ type ModelLoader interface {
 
 func NewArbiter(probe MemoryProbe) *Arbiter
 func (a *Arbiter) Pool(ctx context.Context) ([]Device, error)        // empty or error: ErrProbe
-func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) // ErrProbe, ErrNoFit
+func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) // ErrProbe, ErrNoFit, ErrReserved
 func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error)
 func (a *Arbiter) Loaded(model, device string, usedDeltaMB int, readyAt time.Time)
 func (a *Arbiter) Release(model string)
@@ -115,6 +116,9 @@ Every response carries `"api": "arbiter/v1"`.
 
 ## Wiring
 
+- `ErrReserved` is an `ErrNoFit` that passes: a device has the memory, but
+  another start holds it. The swap then waits for later readings, at most the
+  health check timeout. A model that fits on no device fails at once.
 - `doSwap` asks `Place` for the device and passes `VisibilityEnv` of it to
   the process start for that one start. The model's `cmd` stays device-free.
 - The run loop keeps one cancellable swap handle per model, including its
