@@ -46,8 +46,8 @@ The setting defaults to `false`; with it off nothing changes.
    `CUDA_VISIBLE_DEVICES` you set there.
 4. As soon as the model is ready it serves the waiting request. llama-swap then
    measures how much memory the device gained and remembers the largest growth
-   observed as the model's footprint. If any model stops or is unloaded
-   meanwhile, the reading is unreliable and is dropped; an earlier measurement
+   observed as the model's footprint. If another model starts, stops or
+   is unloaded meanwhile, the reading is unreliable and is dropped; an earlier measurement
    remains in use.
 
 ## What goes wrong

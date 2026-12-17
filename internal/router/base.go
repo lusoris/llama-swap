@@ -27,9 +27,13 @@ type unloadReq struct {
 	respond chan struct{}
 }
 
+// swapHandle lets the run loop end a swap. done closes when the swap goroutine
+// has returned, evicted when the last process it was stopping has stopped;
+// after a cancel that can be later.
 type swapHandle struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel  context.CancelFunc
+	done    chan struct{}
+	evicted chan struct{}
 }
 
 // baseRouter owns the channels, run-loop, and process machinery shared by every
@@ -202,12 +206,12 @@ func (b *baseRouter) StartSwap(modelID string, evict []string) {
 		<-old.done
 	}
 	ctx, cancel := context.WithCancel(b.shutdownCtx)
-	h := swapHandle{cancel: cancel, done: make(chan struct{})}
+	h := swapHandle{cancel: cancel, done: make(chan struct{}), evicted: make(chan struct{})}
 	b.swapHandles[modelID] = h
 	go func() {
 		defer close(h.done)
 		defer cancel()
-		b.doSwap(ctx, modelID, evict)
+		b.doSwap(ctx, modelID, evict, h.evicted)
 	}()
 }
 
@@ -229,8 +233,15 @@ func (b *baseRouter) GrantServe(req scheduler.HandlerReq, modelID string) bool {
 }
 
 // joinSwaps cancels the swaps of the named models and waits until each has
-// ended. Only the run loop may call it: it owns swapHandles.
-func (b *baseRouter) joinSwaps(ids []string) {
+// ended. It also waits for the evictions they started, because the scheduler
+// protects an evicted model only while the swap is active: a stop that arrives
+// later would hit a model it has just granted. That wait ends after timeout.
+// By then the process is inside its stop, and a new start queues behind it.
+// Only the run loop may call it: it owns swapHandles.
+func (b *baseRouter) joinSwaps(timeout time.Duration, ids []string) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	var evictions []chan struct{}
 	for _, id := range ids {
 		if h, ok := b.swapHandles[id]; ok {
 			h.cancel()
@@ -239,7 +250,15 @@ func (b *baseRouter) joinSwaps(ids []string) {
 	for _, id := range ids {
 		if h, ok := b.swapHandles[id]; ok {
 			<-h.done
+			evictions = append(evictions, h.evicted)
 			delete(b.swapHandles, id)
+		}
+	}
+	for _, evicted := range evictions {
+		select {
+		case <-evicted:
+		case <-deadline.C:
+			return
 		}
 	}
 }
@@ -248,7 +267,7 @@ func (b *baseRouter) joinSwaps(ids []string) {
 // in parallel. A model's memory reservation goes only once its process has
 // stopped: until then the process may still hold that memory.
 func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
-	b.joinSwaps(ids)
+	b.joinSwaps(timeout, ids)
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		p, ok := b.processes[id]
@@ -291,27 +310,31 @@ func (b *baseRouter) trackedServe(modelID string, p process.Process) http.Handle
 	}
 }
 
-// evict stops the named processes in parallel. It reports false as soon as
-// ctx is cancelled, without waiting: the stops then finish on their own, so an
-// unload of the swap's target is not held up by the models it was evicting.
-func (b *baseRouter) evict(ctx context.Context, toStop []string, timeout time.Duration) bool {
+// evict stops the named processes in parallel and closes done once all have
+// stopped. It reports false as soon as ctx is cancelled: a stop not yet begun
+// is skipped, the others finish on their own.
+func (b *baseRouter) evict(ctx context.Context, toStop []string, timeout time.Duration, done chan<- struct{}) bool {
 	var wg sync.WaitGroup
 	for _, mID := range toStop {
 		wg.Add(1)
 		go func(p process.Process, id string) {
 			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
 			if err := p.Stop(timeout); err != nil && ctx.Err() == nil {
 				b.logger.Warnf("%s: stopping %s failed: %v", b.name, id, err)
 			}
 		}(b.processes[mID], mID)
 	}
-	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
 		wg.Wait()
+		close(stopped)
 		close(done)
 	}()
 	select {
-	case <-done:
+	case <-stopped:
 	case <-ctx.Done():
 	}
 	return ctx.Err() == nil
@@ -319,9 +342,9 @@ func (b *baseRouter) evict(ctx context.Context, toStop []string, timeout time.Du
 
 // doSwap evicts toStop, starts modelID and reports ready before measuring.
 // Cancellation before ready prevents SwapDone; after ready it ends measurement.
-func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string) {
+func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string, evicted chan<- struct{}) {
 	timeout := b.healthCheckTimeout()
-	if !b.evict(ctx, toStop, timeout) {
+	if !b.evict(ctx, toStop, timeout, evicted) {
 		return
 	}
 

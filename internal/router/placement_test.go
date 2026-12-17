@@ -67,7 +67,7 @@ func swap(t *testing.T, b *baseRouter, model string, toStop ...string) scheduler
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
-		b.doSwap(b.shutdownCtx, model, toStop)
+		b.doSwap(b.shutdownCtx, model, toStop, make(chan struct{}))
 		close(done)
 	}()
 	var ev scheduler.SwapDone
@@ -625,9 +625,57 @@ func TestRouter_UnloadReturnsWhileEvictionStopBlocked(t *testing.T) {
 		&stubPlanner{evict: map[string][]string{"m": {"old"}}}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
 	first := serveAsync(b, "m")
 	waitDone(t, old.stopStarted)
-	waitDone(t, unloadAsync(b, "m"))
+	unloaded := make(chan struct{})
+	go func() {
+		b.Unload(10*time.Millisecond, "m")
+		close(unloaded)
+	}()
+	waitDone(t, unloaded)
+	assert.Equal(t, process.StateStopping, old.State(), "the eviction must still be running")
 	assert.Zero(t, m.runCalls.Load())
 	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+// An unload must not return while a stop begun by the cancelled swap is under
+// way: the scheduler no longer protects the evicted model, and the late stop
+// would hit a model it has just granted.
+func TestRouter_UnloadWaitsForBegunEviction(t *testing.T) {
+	m, old := readyFake("m"), readyFake("old")
+	old.markReady()
+	old.stopBlock = make(chan struct{})
+	b := placementRunBase(t, map[string]process.Process{"m": m, "old": old},
+		&stubPlanner{evict: map[string][]string{"m": {"old"}}}, NewArbiter(&funcProbe{fn: staticPool(nvidiaA)}))
+	first := serveAsync(b, "m")
+	waitDone(t, old.stopStarted)
+	unloaded := make(chan process.ProcessState, 1)
+	go func() {
+		b.Unload(time.Minute, "m")
+		unloaded <- old.State()
+	}()
+	// The waiter is released when the run loop has entered the unload.
+	assert.NotEqual(t, 200, waitCode(t, first))
+	close(old.stopBlock)
+	select {
+	case state := <-unloaded:
+		assert.Equal(t, process.StateStopped, state)
+	case <-time.After(10 * time.Second):
+		t.Fatal("unload did not return")
+	}
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "old")))
+	assert.Equal(t, int32(1), old.stopCalls.Load())
+}
+
+// A cancelled swap skips the evictions it has not begun.
+func TestRouter_CancelledSwapBeginsNoEviction(t *testing.T) {
+	old := readyFake("old")
+	old.markReady()
+	b := newPlacementBase(t, map[string]process.Process{"old": old}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	evicted := make(chan struct{})
+	assert.False(t, b.evict(ctx, []string{"old"}, time.Second, evicted))
+	waitDone(t, evicted)
+	assert.Zero(t, old.stopCalls.Load())
 }
 
 func TestRouter_CancelledSwapCannotCompleteNextAttempt(t *testing.T) {
@@ -661,6 +709,7 @@ func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
 		want   int
 	}{
 		{"other stopped", nothing, stopOther, 0, 0},
+		{"other starting", stopOther, func(_, other *fakeProcess) { other.setState(process.StateStarting) }, 0, 0},
 		{"other stopping", nothing, func(_, other *fakeProcess) { other.setState(process.StateStopping) }, 0, 0},
 		{"target old copy stopped", func(m, _ *fakeProcess) { m.markReady() },
 			func(m, _ *fakeProcess) { m.setState(process.StateStopped) }, 0, 0},

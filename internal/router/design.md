@@ -325,7 +325,8 @@ Method by method, as implemented in `base.go`:
   in-flight contract above). This is the one `Effects` method whose return value
   carries state-machine significance.
 
-- **`StopProcesses(timeout, ids)`** — cancel and join each named swap, then stop
+- **`StopProcesses(timeout, ids)`** — cancel and join each named swap, wait up to
+  `timeout` for the evictions it had begun, then stop
   processes in parallel and **block** until all `Stop` calls return. A reservation
   is released only when its `Stop` call has returned and `State` is `StateStopped`.
   Used by `OnUnload` so an admin `Unload` call waits for stop completion. (Note

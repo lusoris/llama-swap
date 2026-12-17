@@ -148,8 +148,8 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
 		return 0
 	}
-	if b.stoppedDuringMeasurement(dev.Sampled) {
-		b.logger.Infof("%s: footprint on %s unmeasured: process stopped during load", b.name, dev.ID)
+	if b.unsettledSince(dev.Sampled) {
+		b.logger.Infof("%s: footprint on %s unmeasured: another start or a stop overlapped the load", b.name, dev.ID)
 		return 0
 	}
 	for _, d := range devs {
@@ -161,13 +161,18 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 	return 0
 }
 
-// Every process counts, including the target: an older baseline can include
-// its previous copy. Device filtering would miss a move because the arbiter
-// forgets the old device. A later load can measure again.
-func (b *baseRouter) stoppedDuringMeasurement(baseline time.Time) bool {
+// unsettledSince reports whether a process may have freed or taken device
+// memory since the baseline sample, other than the one measured. Only ready
+// processes, and those that stopped before the baseline, are settled. Starting
+// is not: a start that fails or is aborted frees its memory before it reports
+// stopped. Every process counts, including the target, whose previous copy an
+// older baseline can include. Device filtering would miss a move because the
+// arbiter forgets the old device. A later load can measure again.
+func (b *baseRouter) unsettledSince(baseline time.Time) bool {
 	for _, p := range b.processes {
 		st := p.Status()
-		if st.State == process.StateStopping || (!st.StoppedAt.IsZero() && !st.StoppedAt.Before(baseline)) {
+		settled := st.State == process.StateReady || st.State == process.StateStopped
+		if !settled || (!st.StoppedAt.IsZero() && !st.StoppedAt.Before(baseline)) {
 			return true
 		}
 	}
