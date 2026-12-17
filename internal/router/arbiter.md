@@ -7,7 +7,8 @@ The arbiter reserves known footprints while starts are in flight; an
 unmeasured model holds its whole device. Each placement reading counts a
 reservation until that device was sampled after the load became ready. The
 entry remains for older concurrent readings and leaves on release or the
-same model's next placement.
+same model's next placement. A cancelled accepted start keeps its reservation
+until `Stop` completes and the process reports stopped.
 
 The arbiter decides on which accelerator a model loads and when a request
 for it is admitted. It treats every accelerator on the host as one pool and
@@ -40,11 +41,13 @@ are (see `design.md`).
 
 A model's memory need is learned, not declared:
 
-- After a load reaches `ready`, the arbiter records the measured used-memory
-  delta on the device it chose. The footprint is keyed by model only, not by
+- At `ready`, the arbiter settles the reservation and reports the swap complete,
+  so the waiting request can be served. The swap goroutine then records the
+  measured used-memory delta on the device it chose. The footprint is keyed by model only, not by
   device, and keeps the largest delta seen. A stop during the measurement
   invalidates that delta, including a stop of the target's previous copy.
-  The earlier recorded footprint remains. All router processes are checked:
+  The earlier recorded footprint remains. Cancellation during measurement
+  records nothing and logs nothing. All router processes are checked:
   the arbiter forgets the old device when a model moves, so filtering by the
   placed device could miss a concurrent free. A later load can measure again.
 - A model with no recorded footprint is placed on the device with the most
@@ -112,11 +115,12 @@ Every response carries `"api": "arbiter/v1"`.
 
 - `doSwap` asks `Place` for the device and passes `VisibilityEnv` of it to
   the process start for that one start. The model's `cmd` stays device-free.
-- The run loop keeps one cancellable swap handle per model. Unload cancels and
-  joins its accepted swap before stopping that model; a cancelled swap cannot
-  report `SwapDone` to a later attempt. At most one attempt per model exists,
-  so a reservation keyed by model is safe. Cancellation before ready releases
-  that reservation.
+- The run loop keeps one cancellable swap handle per model, including its
+  post-ready measurement. Unload cancels and joins that goroutine before
+  stopping the model. A later swap cancels and joins the old measurement
+  before starting. Cancellation after placement retains the reservation
+  until the process has stopped; a failed start without cancellation releases
+  it.
 - `VisibilityEnv` names one device for certain or fails closed with
   `ErrUnknownVendor`:
   - NVIDIA: `CUDA_VISIBLE_DEVICES=<nvidia-smi UUID>`.

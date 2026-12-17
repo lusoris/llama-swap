@@ -44,10 +44,11 @@ The setting defaults to `false`; with it off nothing changes.
 
    The variable is added after the model's own `env`, so it wins over a
    `CUDA_VISIBLE_DEVICES` you set there.
-4. When the model is ready it measures how much memory the device gained and
-   remembers the largest growth observed as the model's footprint. A process
-   stopping during that measurement makes it unreliable, so that load adds no
-   new footprint; an earlier measurement remains in use.
+4. As soon as the model is ready it serves the waiting request. llama-swap then
+   measures how much memory the device gained and remembers the largest growth
+   observed as the model's footprint. If any model stops or is unloaded
+   meanwhile, the reading is unreliable and is dropped; an earlier measurement
+   remains in use.
 
 ## What goes wrong
 

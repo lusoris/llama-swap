@@ -25,10 +25,14 @@ func ordinal(i int) *int { return &i }
 type funcProbe struct {
 	calls atomic.Int32
 	fn    func() ([]Device, error)
+	ctxFn func(context.Context) ([]Device, error)
 }
 
-func (p *funcProbe) Devices(context.Context) ([]Device, error) {
+func (p *funcProbe) Devices(ctx context.Context) ([]Device, error) {
 	p.calls.Add(1)
+	if p.ctxFn != nil {
+		return p.ctxFn(ctx)
+	}
 	return p.fn()
 }
 
@@ -61,14 +65,24 @@ func newPlacementBase(t *testing.T, procs map[string]process.Process, arb *Arbit
 // swap runs doSwap and returns the SwapDone it sent.
 func swap(t *testing.T, b *baseRouter, model string, toStop ...string) scheduler.SwapDone {
 	t.Helper()
-	go b.doSwap(b.shutdownCtx, model, toStop)
+	done := make(chan struct{})
+	go func() {
+		b.doSwap(b.shutdownCtx, model, toStop)
+		close(done)
+	}()
+	var ev scheduler.SwapDone
 	select {
-	case ev := <-b.swapDoneCh:
-		return ev
-	case <-t.Context().Done():
+	case ev = <-b.swapDoneCh:
+	case <-time.After(10 * time.Second):
 		t.Fatalf("doSwap(%s) sent no SwapDone", model)
 		return scheduler.SwapDone{}
 	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("doSwap(%s) did not finish measurement", model)
+	}
+	return ev
 }
 
 func readyFake(id string) *fakeProcess {
@@ -123,6 +137,33 @@ func waitDone(t *testing.T, done <-chan struct{}) {
 		t.Fatal("operation did not finish")
 	}
 }
+
+func footprintOf(a *Arbiter, model string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.footprints[model]
+}
+
+type restartOrderProcess struct {
+	*fakeProcess
+	firstMeasurementDone <-chan struct{}
+	ordered              atomic.Bool
+}
+
+func (p *restartOrderProcess) EnsureReadyWithEnv(ctx context.Context, timeout time.Duration, env []string) error {
+	if p.runCalls.Load() > 0 {
+		select {
+		case <-p.firstMeasurementDone:
+			p.ordered.Store(true)
+		default:
+		}
+	}
+	return p.fakeProcess.EnsureReadyWithEnv(ctx, timeout, env)
+}
+
+type nonStoppingProcess struct{ *fakeProcess }
+
+func (p *nonStoppingProcess) Stop(time.Duration) error { return nil }
 
 var (
 	nvidiaA = Device{ID: "GPU-aaaa", Name: "A", Vendor: perf.VendorNVIDIA, UUID: "GPU-aaaa", TotalMB: 24000, FreeMB: 24000}
@@ -461,6 +502,117 @@ func TestRouter_UnloadJoinsBlockedStart(t *testing.T) {
 	arb.mu.Lock()
 	assert.Empty(t, arb.reservations)
 	arb.mu.Unlock()
+	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+func TestRouter_Placement_ServesBeforeFootprintReading(t *testing.T) {
+	m := readyFake("m")
+	entered := make(chan struct{})
+	var once sync.Once
+	probe := &funcProbe{fn: func() ([]Device, error) {
+		d := nvidiaA
+		d.Sampled = time.Now()
+		if m.State() == process.StateReady {
+			once.Do(func() { close(entered) })
+			d.Sampled = time.Now().Add(-time.Hour)
+		}
+		return []Device{d}, nil
+	}}
+	arb := NewArbiter(probe)
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "m")))
+	waitDone(t, entered)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Zero(t, footprintOf(arb, "m"))
+}
+
+func TestRouter_Placement_UnloadCancelsMeasurement(t *testing.T) {
+	m := readyFake("m")
+	entered := make(chan struct{})
+	probe := &funcProbe{ctxFn: func(ctx context.Context) ([]Device, error) {
+		if m.State() != process.StateReady {
+			return staticPool(nvidiaA)()
+		}
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	arb := NewArbiter(probe)
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "m")))
+	waitDone(t, entered)
+	waitDone(t, unloadAsync(b, "m"))
+	assert.Empty(t, b.swapHandles)
+	assert.Zero(t, footprintOf(arb, "m"))
+}
+
+func TestRouter_Placement_RestartJoinsFirstMeasurement(t *testing.T) {
+	firstDone := make(chan struct{})
+	m := &restartOrderProcess{fakeProcess: readyFake("m"), firstMeasurementDone: firstDone}
+	firstEntered := make(chan struct{})
+	secondEntered := make(chan struct{})
+	var measured atomic.Int32
+	probe := &funcProbe{ctxFn: func(ctx context.Context) ([]Device, error) {
+		if m.State() != process.StateReady {
+			return staticPool(nvidiaA)()
+		}
+		if measured.Add(1) == 1 {
+			close(firstEntered)
+			<-ctx.Done()
+			close(firstDone)
+			return nil, ctx.Err()
+		}
+		close(secondEntered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	arb := NewArbiter(probe)
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "m")))
+	waitDone(t, firstEntered)
+	require.NoError(t, m.Stop(time.Second)) // TTL stops outside the router.
+	assert.Equal(t, 200, waitCode(t, serveAsync(b, "m")))
+	waitDone(t, firstDone)
+	waitDone(t, secondEntered)
+	assert.True(t, m.ordered.Load())
+	assert.Zero(t, footprintOf(arb, "m"))
+	waitDone(t, unloadAsync(b, "m"))
+}
+
+func TestRouter_Placement_ReservationHeldUntilStopCompletes(t *testing.T) {
+	m := newFakeProcess("m")
+	m.stopBlock = make(chan struct{})
+	var release sync.Once
+	finishStop := func() { release.Do(func() { close(m.stopBlock) }) }
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	t.Cleanup(finishStop)
+	first := serveAsync(b, "m")
+	waitDone(t, m.runStarted)
+	unloaded := unloadAsync(b, "m")
+	waitDone(t, m.stopStarted)
+	older := nvidiaA
+	older.Sampled = time.Now().Add(-time.Hour)
+	_, err := arb.PlaceWithDevices([]Device{older}, "other")
+	assert.ErrorIs(t, err, ErrNoFit)
+	finishStop()
+	waitDone(t, unloaded)
+	_, err = arb.PlaceWithDevices([]Device{older}, "other")
+	assert.NoError(t, err)
+	assert.NotEqual(t, 200, waitCode(t, first))
+}
+
+func TestRouter_Placement_ReservationKeptIfStopLeavesProcessRunning(t *testing.T) {
+	m := &nonStoppingProcess{fakeProcess: newFakeProcess("m")}
+	arb := NewArbiter(&funcProbe{fn: staticPool(nvidiaA)})
+	b := placementRunBase(t, map[string]process.Process{"m": m}, &stubPlanner{}, arb)
+	first := serveAsync(b, "m")
+	waitDone(t, m.runStarted)
+	waitDone(t, unloadAsync(b, "m"))
+	older := nvidiaA
+	older.Sampled = time.Now().Add(-time.Hour)
+	_, err := arb.PlaceWithDevices([]Device{older}, "other")
+	assert.ErrorIs(t, err, ErrNoFit)
 	assert.NotEqual(t, 200, waitCode(t, first))
 }
 

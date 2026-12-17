@@ -42,7 +42,7 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
-	// swapHandles is owned by run(). A later swap replaces the finished handle.
+	// swapHandles is owned by run(). A later swap joins the old measurement.
 	swapHandles map[string]swapHandle
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
@@ -194,6 +194,13 @@ func (b *baseRouter) ModelState(modelID string) (process.ProcessState, bool) {
 
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
 func (b *baseRouter) StartSwap(modelID string, evict []string) {
+	if old, ok := b.swapHandles[modelID]; ok {
+		// A second swap starts only after the first SwapDone or its unload.
+		// The old goroutine can only be measuring; cancellation ends that
+		// measurement without a send to the run loop, so joining is safe.
+		old.cancel()
+		<-old.done
+	}
 	ctx, cancel := context.WithCancel(b.shutdownCtx)
 	h := swapHandle{cancel: cancel, done: make(chan struct{})}
 	b.swapHandles[modelID] = h
@@ -221,9 +228,9 @@ func (b *baseRouter) GrantServe(req scheduler.HandlerReq, modelID string) bool {
 	return b.grant(req, scheduler.HandlerResp{HandleFunc: b.trackedServe(modelID, p)})
 }
 
-// StopProcesses cancels and joins accepted swaps before stopping the named
-// processes in parallel. The run loop owns swapHandles and calls this method.
-func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
+// joinSwaps cancels the swaps of the named models and waits until each has
+// ended. Only the run loop may call it: it owns swapHandles.
+func (b *baseRouter) joinSwaps(ids []string) {
 	for _, id := range ids {
 		if h, ok := b.swapHandles[id]; ok {
 			h.cancel()
@@ -235,6 +242,13 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
 			delete(b.swapHandles, id)
 		}
 	}
+}
+
+// StopProcesses ends the swaps of the named models, then stops the processes
+// in parallel. A model's memory reservation goes only once its process has
+// stopped: until then the process may still hold that memory.
+func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
+	b.joinSwaps(ids)
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		p, ok := b.processes[id]
@@ -246,6 +260,9 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
 			defer wg.Done()
 			if err := p.Stop(timeout); err != nil {
 				b.logger.Warnf("%s: stopping %s failed: %v", b.name, id, err)
+			}
+			if arb := b.placement.Load(); arb != nil && p.State() == process.StateStopped {
+				arb.Release(id)
 			}
 		}(id, p)
 	}
@@ -300,8 +317,8 @@ func (b *baseRouter) evict(ctx context.Context, toStop []string, timeout time.Du
 	return ctx.Err() == nil
 }
 
-// doSwap evicts toStop, starts modelID and reports the result. Cancelling ctx
-// ends it at once: no start follows and no SwapDone is sent.
+// doSwap evicts toStop, starts modelID and reports ready before measuring.
+// Cancellation before ready prevents SwapDone; after ready it ends measurement.
 func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string) {
 	timeout := b.healthCheckTimeout()
 	if !b.evict(ctx, toStop, timeout) {
@@ -309,12 +326,13 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string
 	}
 
 	var err error
+	var measurement *placementMeasurement
 	if arb := b.placement.Load(); arb != nil {
 		var stoppedAt time.Time
 		if len(toStop) > 0 {
 			stoppedAt = time.Now()
 		}
-		err = b.placedStart(ctx, arb, modelID, timeout, stoppedAt)
+		measurement, err = b.placedStart(ctx, arb, modelID, timeout, stoppedAt)
 	} else {
 		err = b.ensureReady(ctx, modelID, timeout, nil)
 	}
@@ -325,6 +343,14 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, toStop []string
 	select {
 	case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err}:
 	case <-ctx.Done():
+		return
+	}
+	if err != nil || measurement == nil || ctx.Err() != nil {
+		return
+	}
+	delta := b.measureDelta(ctx, measurement.arb, measurement.dev, measurement.readyAt, timeout)
+	if ctx.Err() == nil {
+		measurement.arb.Loaded(modelID, measurement.dev.ID, delta, measurement.readyAt)
 	}
 }
 

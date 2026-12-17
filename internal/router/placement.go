@@ -65,11 +65,17 @@ func VisibilityEnv(d Device) ([]string, error) {
 	}
 }
 
-// placedStart places modelID, starts it on the placed device and records its
-// measured footprint. stoppedAt is when the evictions finished, or zero when
-// there were none: placement and the baseline then rest on a reading taken
-// after it.
-func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) error {
+type placementMeasurement struct {
+	arb     *Arbiter
+	dev     Device
+	readyAt time.Time
+}
+
+// placedStart places modelID and starts it on the placed device. The caller
+// measures after reporting ready. stoppedAt is when the evictions finished,
+// or zero when there were none: placement and the baseline then rest on a
+// reading taken after it.
+func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID string, timeout time.Duration, stoppedAt time.Time) (*placementMeasurement, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	if b.processes[modelID].State() == process.StateReady {
@@ -79,28 +85,22 @@ func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID s
 		err := b.processes[modelID].WaitReady(waitCtx)
 		stopWaiting()
 		if err == nil && b.processes[modelID].State() == process.StateReady {
-			return nil
+			return nil, nil
 		}
 	}
 
 	devs, err := b.freshPool(ctx, arb, stoppedAt, "")
 	if err != nil {
-		return fmt.Errorf("placing %s: %w", modelID, err)
+		return nil, fmt.Errorf("placing %s: %w", modelID, err)
 	}
 	pl, err := arb.PlaceWithDevices(devs, modelID)
 	if err != nil {
-		return fmt.Errorf("placing %s: %w", modelID, err)
+		return nil, fmt.Errorf("placing %s: %w", modelID, err)
 	}
-	// An unload can cancel after placement but before readiness or measurement.
-	defer func() {
-		if parent.Err() != nil {
-			arb.Release(modelID)
-		}
-	}()
 	dev, env, err := placedDevice(devs, pl)
 	if err != nil {
 		arb.Release(modelID)
-		return fmt.Errorf("placing %s: %w", modelID, err)
+		return nil, fmt.Errorf("placing %s: %w", modelID, err)
 	}
 	b.logger.Infof("%s: placing %s on %s (%s)", b.name, modelID, dev.ID, dev.Name)
 
@@ -108,16 +108,18 @@ func (b *baseRouter) placedStart(parent context.Context, arb *Arbiter, modelID s
 	// model reports loading progress, so a fixed one must not cut it off.
 	err = b.ensureReady(parent, modelID, timeout, env)
 	if err != nil {
-		arb.Release(modelID)
-		return err
+		// A cancelled accepted start can still own device memory until Stop.
+		if parent.Err() == nil {
+			arb.Release(modelID)
+		}
+		return nil, err
 	}
 	readyAt := time.Now()
-	delta := b.measureDelta(parent, arb, dev, readyAt, timeout)
 	if err := parent.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	arb.Loaded(modelID, dev.ID, delta, readyAt)
-	return nil
+	arb.Loaded(modelID, dev.ID, 0, readyAt)
+	return &placementMeasurement{arb: arb, dev: dev, readyAt: readyAt}, nil
 }
 
 // placedDevice finds the placed device in the reading and builds its env.
@@ -139,10 +141,11 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	devs, err := b.freshPool(ctx, arb, readyAt, dev.ID)
+	if parent.Err() != nil {
+		return 0
+	}
 	if err != nil {
-		if parent.Err() == nil {
-			b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
-		}
+		b.logger.Warnf("%s: footprint of a model on %s not measured: %v", b.name, dev.ID, err)
 		return 0
 	}
 	if b.stoppedDuringMeasurement(dev.Sampled) {
@@ -154,9 +157,7 @@ func (b *baseRouter) measureDelta(parent context.Context, arb *Arbiter, dev Devi
 			return max(0, (d.TotalMB-d.FreeMB)-(dev.TotalMB-dev.FreeMB))
 		}
 	}
-	if parent.Err() == nil {
-		b.logger.Warnf("%s: footprint not measured: %s left the pool", b.name, dev.ID)
-	}
+	b.logger.Warnf("%s: footprint not measured: %s left the pool", b.name, dev.ID)
 	return 0
 }
 
