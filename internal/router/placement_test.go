@@ -760,7 +760,8 @@ func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
 			b := newPlacementBase(t, map[string]process.Process{"m": m, "other": other}, nil)
 			tc.before(m, other)
 			baseline := nvidiaA
-			baseline.Sampled = time.Now()
+			baseline.Sampled = clockPast(t, time.Now())
+			clockPast(t, baseline.Sampled)
 			tc.during(m, other)
 
 			used := nvidiaA
@@ -774,6 +775,21 @@ func TestRouter_FootprintVoidsStopDuringLoad(t *testing.T) {
 			assert.Equal(t, tc.want, pl.NeedMB)
 		})
 	}
+}
+
+// clockPast waits until the clock reads later than ts and returns that time.
+// Windows clocks can return the same time for calls close together, which
+// would put a step and the baseline at one instant.
+func clockPast(t *testing.T, ts time.Time) time.Time {
+	t.Helper()
+	for range 1000 {
+		if now := time.Now(); now.After(ts) {
+			return now
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("clock did not pass %v", ts)
+	return ts
 }
 
 func TestRouter_VisibilityEnv(t *testing.T) {
