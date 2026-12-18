@@ -5,7 +5,7 @@
 # That is what lets an artifacts image be keyed on this base's tag plus the
 # project's own two files, with nothing to infer from a shared Dockerfile.
 
-ARG CUDA_DEVEL_IMAGE=nvidia/cuda:12.9.2-devel-ubuntu24.04@sha256:16656a1ef115bca9e1f820c6349876f1486d2b3c9a0e615773799fe402960dc5
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04@sha256:eb219cfc50a7073426a21de46fdd8756394ca71ed115b6a33963536ceb199971
 FROM ${CUDA_DEVEL_IMAGE}
 
 # Compute capabilities compiled as SASS, shared by every CUDA build.
