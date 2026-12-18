@@ -56,6 +56,7 @@ func getGpuStats(ctx context.Context, every time.Duration, logger *logmon.Monito
 }
 
 func readLACTStats(socketPath string, logger *logmon.Monitor) []GpuStat {
+	sampled := time.Now()
 	dialer := &net.Dialer{Timeout: 2 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -84,6 +85,7 @@ func readLACTStats(socketPath string, logger *logmon.Monitor) []GpuStat {
 		if err != nil || stat.MemTotalMB == 0 {
 			continue
 		}
+		stat.Timestamp = sampled
 		stats = append(stats, stat)
 	}
 	return stats
@@ -156,7 +158,7 @@ func tryNvidiaSmi(ctx context.Context, every time.Duration, logger *logmon.Monit
 	}
 
 	cmd := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-gpu=index,name,uuid,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw",
+		nvidiaQueryFields,
 		"--format=csv,noheader,nounits",
 		"--loop", fmt.Sprintf("%d", sec),
 	)
@@ -175,20 +177,8 @@ func tryNvidiaSmi(ctx context.Context, every time.Duration, logger *logmon.Monit
 	go func() {
 		defer close(ch)
 
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-
-			stat := ParseNvidiaSmiLine(line)
-			if stat != nil {
-				select {
-				case ch <- []GpuStat{*stat}:
-				default:
-				}
-			}
+		if err := ReadNvidiaSmiRounds(ctx, stdout, time.Duration(sec)*time.Second, ch, logger); err != nil && ctx.Err() == nil {
+			logger.Errorf("nvidia-smi read failed: %s", err)
 		}
 		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
 			logger.Errorf("nvidia-smi exited: %s", err.Error())
@@ -201,6 +191,7 @@ func tryNvidiaSmi(ctx context.Context, every time.Duration, logger *logmon.Monit
 func pollRocmSmi(ctx context.Context, logger *logmon.Monitor) []GpuStat {
 	const pollTimeout = 5 * time.Second
 	pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+	sampled := time.Now()
 	cmd := exec.CommandContext(pollCtx, "rocm-smi", "-i", "-P", "-t", "-f", "-u", "--showmemuse", "--showmeminfo", "vram", "--showproductname", "--csv")
 	out, err := cmd.Output()
 	timedOut := pollCtx.Err() == context.DeadlineExceeded
@@ -211,7 +202,11 @@ func pollRocmSmi(ctx context.Context, logger *logmon.Monitor) []GpuStat {
 		}
 		return nil
 	}
-	return parseRocmSmiOutput(out, logger)
+	stats := parseRocmSmiOutput(out, logger)
+	for i := range stats {
+		stats[i].Timestamp = sampled
+	}
+	return stats
 }
 
 func parseRocmSmiOutput(out []byte, logger *logmon.Monitor) []GpuStat {
@@ -275,6 +270,8 @@ type rocmSmiMeta struct {
 	deviceName string
 	cardSeries string
 	gfxVersion string
+	memTotalOK bool
+	memUsedOK  bool
 }
 
 type rocmColSetter func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool
@@ -356,12 +353,14 @@ var rocmSmiColSetters = map[string]rocmColSetter{
 	"VRAM Total Memory (B)": func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool {
 		if v, ok := parseRocmBytesToMB(col, val, logger); ok {
 			result.MemTotalMB = v
+			meta.memTotalOK = true
 		}
 		return true
 	},
 	"VRAM Total Used Memory (B)": func(col, val string, result *GpuStat, meta *rocmSmiMeta, logger *logmon.Monitor) bool {
 		if v, ok := parseRocmBytesToMB(col, val, logger); ok {
 			result.MemUsedMB = v
+			meta.memUsedOK = true
 		}
 		return true
 	},
@@ -409,6 +408,7 @@ func parseRocmSmiLine(header string, line string, loggers ...*logmon.Monitor) *G
 
 	result := &GpuStat{
 		Timestamp: time.Now(),
+		Vendor:    VendorAMD,
 		ID:        -1,
 	}
 	var meta rocmSmiMeta
@@ -426,6 +426,9 @@ func parseRocmSmiLine(header string, line string, loggers ...*logmon.Monitor) *G
 
 	if result.ID == -1 {
 		return nil
+	}
+	if !meta.memTotalOK || !meta.memUsedOK {
+		result.MemTotalMB, result.MemUsedMB = 0, 0
 	}
 
 	if result.MemTotalMB > 0 {
@@ -569,10 +572,8 @@ func lactExtractTemps(temps map[string]lactTempEntry) (int, int) {
 
 func lactBuildGpuStat(stats lactDeviceStats, id string, name string, index int) GpuStat {
 	var memUsedMB, memTotalMB int
-	if stats.Vram.Used != nil {
+	if stats.Vram.Used != nil && stats.Vram.Total != nil {
 		memUsedMB = int(*stats.Vram.Used / 1024 / 1024)
-	}
-	if stats.Vram.Total != nil {
 		memTotalMB = int(*stats.Vram.Total / 1024 / 1024)
 	}
 

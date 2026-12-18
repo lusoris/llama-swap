@@ -36,6 +36,33 @@ func newProcessCommand(t *testing.T, conf config.ModelConfig) *ProcessCommand {
 	return p
 }
 
+func TestProcess_StoppedAtPersistsThroughStart(t *testing.T) {
+	p := &ProcessCommand{id: "stopped-at"}
+	l := &lifecycle{p: p, state: StateStopped}
+	if got := p.Status().StoppedAt; !got.IsZero() {
+		t.Fatalf("initial StoppedAt = %v, want zero", got)
+	}
+	l.setState(StateStarting)
+	l.setState(StateReady)
+	if got := p.Status().StoppedAt; !got.IsZero() {
+		t.Fatalf("before stop StoppedAt = %v, want zero", got)
+	}
+	l.setState(StateStopped)
+	stoppedAt := p.Status().StoppedAt
+	if stoppedAt.IsZero() {
+		t.Fatal("StoppedAt was not set on stop")
+	}
+	l.setState(StateStopped)
+	if got := p.Status().StoppedAt; !got.Equal(stoppedAt) {
+		t.Fatalf("idempotent stop changed StoppedAt: %v", got)
+	}
+	l.setState(StateStarting)
+	l.setState(StateReady)
+	if got := p.Status().StoppedAt; !got.Equal(stoppedAt) {
+		t.Fatalf("restart lost StoppedAt: %v", got)
+	}
+}
+
 // runAsync starts Run in a goroutine and waits until the process is ready,
 // matching the new interface contract where Run blocks until the process is
 // terminated. Returns a channel that delivers Run's eventual error.

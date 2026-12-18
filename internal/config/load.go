@@ -356,9 +356,30 @@ func finalizeRouting(config *Config) error {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
+	if err := validatePlacement(config); err != nil {
+		return err
+	}
 	for modelID := range config.Routing.Scheduler.Settings.Fifo.Priority {
 		if _, found := config.RealModelName(modelID); !found {
 			return fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+		}
+	}
+	return nil
+}
+
+// validatePlacement refuses a routing.placement that could not measure memory:
+// with no performance monitor, or with a model that reports ready before its
+// weights are loaded.
+func validatePlacement(config *Config) error {
+	if !config.Routing.Placement {
+		return nil
+	}
+	if config.Performance.Disabled {
+		return fmt.Errorf("routing.placement needs performance monitoring: performance.disabled must be false")
+	}
+	for modelID, model := range config.Models {
+		if strings.TrimSpace(model.CheckEndpoint) == "none" {
+			return fmt.Errorf("model %s: routing.placement needs a readiness check; set checkEndpoint to a health path instead of none", modelID)
 		}
 	}
 	return nil

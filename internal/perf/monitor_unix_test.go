@@ -20,6 +20,7 @@ func TestParseRocmSmiLine_ValidLine_v5(t *testing.T) {
 	require.NotNil(t, stat)
 
 	assert.Equal(t, 0, stat.ID)
+	assert.Equal(t, VendorAMD, stat.Vendor)
 	assert.Equal(t, 38, stat.TempC)
 	assert.Equal(t, 39, stat.VramTempC)
 	assert.Equal(t, 20.0, stat.FanSpeedPct)
@@ -39,6 +40,7 @@ func TestParseRocmSmiLine_ValidLine_v7(t *testing.T) {
 	require.NotNil(t, stat)
 
 	assert.Equal(t, 0, stat.ID)
+	assert.Equal(t, VendorAMD, stat.Vendor)
 	assert.Equal(t, 38, stat.TempC)
 	assert.Equal(t, 39, stat.VramTempC)
 	assert.Equal(t, 20.0, stat.FanSpeedPct)
@@ -47,6 +49,36 @@ func TestParseRocmSmiLine_ValidLine_v7(t *testing.T) {
 	assert.Equal(t, 17179869184/(1024*1024), stat.MemUsedMB)
 	assert.Equal(t, 34359738368/(1024*1024), stat.MemTotalMB)
 	assert.Equal(t, 50.0, stat.MemUtilPct)
+}
+
+func TestParseRocmSmiLine_UnreadableMemory(t *testing.T) {
+	for _, tc := range []struct{ header, line string }{
+		{"device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,N/A"},
+		{"device,VRAM Total Memory (B)", "card0,34359738368"},
+		{"device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,-1"},
+	} {
+		stat := parseRocmSmiLine(tc.header, tc.line)
+		require.NotNil(t, stat)
+		assert.Zero(t, stat.MemTotalMB)
+		assert.Zero(t, stat.MemUsedMB)
+	}
+	stat := parseRocmSmiLine("device,VRAM Total Memory (B),VRAM Total Used Memory (B)", "card0,34359738368,0")
+	require.NotNil(t, stat)
+	assert.Equal(t, 32768, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
+}
+
+func TestLactBuildGpuStat_UnreadableMemory(t *testing.T) {
+	var stats lactDeviceStats
+	total, used := uint64(8*1024*1024*1024), uint64(0)
+	stats.Vram.Total = &total
+	stat := lactBuildGpuStat(stats, "gpu", "GPU", 0)
+	assert.Zero(t, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
+	stats.Vram.Used = &used
+	stat = lactBuildGpuStat(stats, "gpu", "GPU", 0)
+	assert.Equal(t, 8192, stat.MemTotalMB)
+	assert.Zero(t, stat.MemUsedMB)
 }
 
 func TestParseRocmSmiLine_InvalidLines(t *testing.T) {

@@ -37,6 +37,7 @@ type fakeProcess struct {
 	mu          sync.Mutex
 	state       process.ProcessState
 	readySince  time.Time
+	stoppedAt   time.Time
 	readyCh     chan struct{}
 	stopCh      chan struct{}
 	runStarted  chan struct{} // closed on the first Run/EnsureReady call that starts
@@ -70,6 +71,9 @@ type fakeProcess struct {
 	// stopStarted) before completing. Tests use this to prove that several
 	// Stop calls can be in flight simultaneously.
 	stopBlock chan struct{}
+
+	// startEnvs records the env each start consumed, in order. Guarded by mu.
+	startEnvs [][]string
 
 	runCalls     atomic.Int32
 	stopCalls    atomic.Int32
@@ -108,6 +112,9 @@ func (f *fakeProcess) setState(s process.ProcessState) {
 }
 
 func (f *fakeProcess) setStateLocked(s process.ProcessState) {
+	if s == process.StateStopped && f.state != process.StateStopped {
+		f.stoppedAt = time.Now()
+	}
 	if s != process.StateReady {
 		f.readySince = time.Time{}
 	} else if f.state != process.StateReady {
@@ -143,7 +150,7 @@ func (f *fakeProcess) State() process.ProcessState {
 func (f *fakeProcess) Status() process.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return process.Status{State: f.state, ReadySince: f.readySince}
+	return process.Status{State: f.state, ReadySince: f.readySince, StoppedAt: f.stoppedAt}
 }
 
 func (f *fakeProcess) markReady() { f.setState(process.StateReady) }
@@ -229,6 +236,10 @@ func (f *fakeProcess) lastStopTimeout() time.Duration {
 // under opMu (the fake's stand-in for the run loop) so a stop still in flight
 // holds the caller until the process is really stopped, then starts.
 func (f *fakeProcess) EnsureReady(ctx context.Context, _ time.Duration) error {
+	return f.EnsureReadyWithEnv(ctx, 0, nil)
+}
+
+func (f *fakeProcess) EnsureReadyWithEnv(ctx context.Context, _ time.Duration, env []string) error {
 	f.mu.Lock()
 	select {
 	case <-f.ensureAsked:
@@ -257,6 +268,7 @@ func (f *fakeProcess) EnsureReady(ctx context.Context, _ time.Duration) error {
 	}
 	// Counted as a run: EnsureReady is how the router starts a process now.
 	f.runCalls.Add(1)
+	f.startEnvs = append(f.startEnvs, append([]string(nil), env...))
 	f.setStateLocked(process.StateStarting)
 	select {
 	case <-f.runStarted:
@@ -276,6 +288,13 @@ func (f *fakeProcess) EnsureReady(ctx context.Context, _ time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// consumedStartEnvs returns the env each start consumed, in order.
+func (f *fakeProcess) consumedStartEnvs() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.startEnvs...)
 }
 
 func (f *fakeProcess) WaitReady(ctx context.Context) error {

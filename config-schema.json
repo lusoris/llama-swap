@@ -996,6 +996,11 @@
                         }
                     },
                     "additionalProperties": false
+                },
+                "placement": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Place every model start on the accelerator with the most measured free memory that fits the model, and restrict the process to it with the vendor's device-visibility environment variable. Needs performance monitoring (performance.disabled must be false). A start fails when memory cannot be read, no device fits, or the device's vendor is unknown."
                 }
             },
             "additionalProperties": false
@@ -1027,6 +1032,35 @@
                     "required": [
                         "groups"
                     ]
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "routing": {
+                        "properties": {
+                            "placement": { "const": true }
+                        },
+                        "required": ["placement"]
+                    }
+                },
+                "required": ["routing"]
+            },
+            "then": {
+                "properties": {
+                    "performance": {
+                        "properties": {
+                            "disabled": { "const": false }
+                        }
+                    },
+                    "models": {
+                        "additionalProperties": {
+                            "properties": {
+                                "checkEndpoint": { "not": { "const": "none" } }
+                            }
+                        }
+                    }
                 }
             }
         }

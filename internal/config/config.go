@@ -262,6 +262,10 @@ func (c Config) TailcatEnabled() bool {
 type RoutingConfig struct {
 	Scheduler SchedulerConfig `yaml:"scheduler"`
 	Router    RouterConfig    `yaml:"router"`
+
+	// Placement makes the router choose the accelerator for every model start
+	// from measured free memory and restrict the process to it. Default off.
+	Placement bool `yaml:"placement"`
 }
 
 type SchedulerConfig struct {

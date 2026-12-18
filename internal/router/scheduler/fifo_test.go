@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,15 +223,18 @@ func TestFIFO_SendAdmission_NilAdmitPreservesExistingBehavior(t *testing.T) {
 	}
 }
 
-func TestFIFO_ReleaseWithoutReservationPanics(t *testing.T) {
+func TestFIFO_ReleaseWithoutReservationIsLogged(t *testing.T) {
 	s := newFIFO(&stubPlanner{}, newFakeEffects())
+	s.logger = logmon.NewWriter(io.Discard)
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("release without reservation did not panic")
-		}
-	}()
 	s.release("a")
+
+	if n, ok := s.reserved["a"]; ok {
+		t.Fatalf("reserved[a] = %d, want no entry", n)
+	}
+	if log := string(s.logger.GetHistory()); !strings.Contains(log, "release without reservation for model a") {
+		t.Fatalf("missing error in log: %q", log)
+	}
 }
 
 func TestFIFO_FastPath(t *testing.T) {

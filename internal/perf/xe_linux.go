@@ -95,6 +95,7 @@ type xeCard struct {
 // measures each one through query. A device whose memory cannot be read is
 // left out rather than reported with a guessed size.
 func readXeDevices(sysRoot, devRoot string, query xeQueryFunc) []GpuStat {
+	sampled := time.Now()
 	cards, _ := filepath.Glob(filepath.Join(sysRoot, "class", "drm", "card*"))
 
 	var found []xeCard
@@ -139,7 +140,7 @@ func readXeDevices(sysRoot, devRoot string, query xeQueryFunc) []GpuStat {
 		}
 
 		stats = append(stats, GpuStat{
-			Timestamp:  time.Now(),
+			Timestamp:  sampled,
 			Vendor:     VendorIntel,
 			ID:         c.num,
 			Name:       fmt.Sprintf("Intel GPU %s (xe)", strings.TrimSpace(string(pciDevice))),
