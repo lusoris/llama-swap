@@ -300,102 +300,51 @@ func digestDisabledCUDAFile(rule renovatePackageRule) string {
 	if rule.Enabled == nil || *rule.Enabled ||
 		(len(rule.MatchUpdateTypes) != 0 && !slices.Contains(rule.MatchUpdateTypes, "digest") &&
 			!slices.Contains(rule.MatchUpdateTypes, "pinDigest")) ||
-		!renovateSelectorMatches(rule.MatchDepNames, "nvidia/cuda") ||
-		!renovateSelectorMatches(rule.MatchPackageNames, "nvidia/cuda") {
+		selectorExcludes(rule.MatchDepNames, "nvidia/cuda") ||
+		selectorExcludes(rule.MatchPackageNames, "nvidia/cuda") {
 		return ""
 	}
 	for _, file := range cudaHoldFiles {
-		if renovateSelectorMatches(rule.MatchFileNames, file) {
+		if !selectorExcludes(rule.MatchFileNames, file) {
 			return file
 		}
 	}
 	return ""
 }
 
-func renovateSelectorMatches(patterns []string, value string) bool {
+func selectorExcludes(patterns []string, value string) bool {
 	if len(patterns) == 0 {
-		return true
+		return false
 	}
-	hasPositive, matchedPositive := false, false
 	for _, pattern := range patterns {
-		if rest, negative := strings.CutPrefix(pattern, "!"); negative {
-			if renovatePatternMatches(rest, value) {
-				return false
-			}
-			continue
+		if pattern == "" || strings.HasPrefix(pattern, "!") || !positivePatternExcludes(pattern, value) {
+			return false
 		}
-		hasPositive = true
-		matchedPositive = matchedPositive || renovatePatternMatches(pattern, value)
 	}
-	return !hasPositive || matchedPositive
+	return true
 }
 
-func renovatePatternMatches(pattern, value string) bool {
-	if pattern == "*" {
-		return true
-	}
+func positivePatternExcludes(pattern, value string) bool {
 	if strings.HasPrefix(pattern, "/") {
 		body, ignoreCase := strings.CutSuffix(pattern, "/i")
-		if ignoreCase || strings.HasSuffix(pattern, "/") {
-			if !ignoreCase {
-				body = strings.TrimSuffix(pattern, "/")
+		if !ignoreCase {
+			if !strings.HasSuffix(pattern, "/") {
+				return false
 			}
-			body = strings.TrimPrefix(body, "/")
-			if ignoreCase {
-				body = "(?i)" + body
-			}
-			re, err := regexp.Compile(body)
-			return err != nil || re.MatchString(value)
+			body = strings.TrimSuffix(pattern, "/")
 		}
-	}
-	// Unmodeled minimatch syntax must not make this guard miss a disabling rule.
-	if strings.ContainsAny(pattern, `[]\`) {
-		return true
-	}
-	re, err := regexp.Compile("(?i)^" + renovateGlobRegex(pattern) + "$")
-	return err != nil || re.MatchString(value)
-}
-
-func appendRenovateGlobStar(result *strings.Builder, pattern string, i int) int {
-	if i+1 == len(pattern) || pattern[i+1] != '*' {
-		result.WriteString("[^/]*")
-		return i
-	}
-	i++
-	if i+1 < len(pattern) && pattern[i+1] == '/' {
-		result.WriteString("(?:.*/)?")
-		return i + 1
-	}
-	result.WriteString(".*")
-	return i
-}
-
-func renovateGlobRegex(pattern string) string {
-	var result strings.Builder
-	braceDepth := 0
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '*':
-			i = appendRenovateGlobStar(&result, pattern, i)
-		case '?':
-			result.WriteString("[^/]")
-		case '{':
-			braceDepth++
-			result.WriteString("(?:")
-		case '}':
-			braceDepth--
-			result.WriteByte(')')
-		case ',':
-			if braceDepth > 0 {
-				result.WriteByte('|')
-			} else {
-				result.WriteByte(',')
-			}
-		default:
-			result.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
+		body = strings.TrimPrefix(body, "/")
+		if ignoreCase {
+			body = "(?i)" + body
 		}
+		re, err := regexp.Compile(body)
+		return err == nil && !re.MatchString(value)
 	}
-	return result.String()
+	meta := strings.IndexAny(pattern, `*?[]{}()!+@\`)
+	if meta < 0 {
+		return !strings.EqualFold(pattern, value)
+	}
+	return !strings.HasPrefix(strings.ToLower(value), strings.ToLower(pattern[:meta]))
 }
 
 func TestRenovate_DisabledDigestRuleSelectors(t *testing.T) {
@@ -417,7 +366,14 @@ func TestRenovate_DisabledDigestRuleSelectors(t *testing.T) {
 		{"devcontainer", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{".devcontainer/devcontainer.json"}}, false},
 		{"other_dependency", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}, MatchDepNames: []string{"alpine"}}, false},
 		{"major_only", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}, MatchUpdateTypes: []string{"major"}}, false},
-		{"negative_file", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/**", "!docker/unified/**"}}, false},
+		{"negative_file", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/**", "!docker/unified/**"}}, true},
+		{"negative_class_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"!docker/unified/[xy]*"}}, true},
+		{"file_extglob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/@(runtime|base-cuda).Dockerfile"}}, true},
+		{"file_embedded_globstar", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/**/runtime.Dockerfile"}}, true},
+		{"file_nonmatching_regex", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{`/^ui\//`}}, false},
+		{"file_matching_regex", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{`/^docker\/unified\//`}}, true},
+		{"file_invalid_regex", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{`/[unclosed/`}}, true},
+		{"file_uppercase_exact", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"DOCKER/UNIFIED/RUNTIME.DOCKERFILE"}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := digestDisabledCUDAFile(tc.rule) != ""
