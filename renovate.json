@@ -40,9 +40,11 @@
       "enabled": false
     },
     {
-      "description": "Case labels in build-image.sh key on exact CUDA versions; only digest refreshes are allowed and version changes require manual table edits",
+      "description": "Case labels in build-image.sh key on exact CUDA versions; Dockerfile ARG defaults mirror its CUDA 12 row, so version changes require manual table edits while digest refreshes remain allowed",
       "matchFileNames": [
-        "docker/unified/build-image.sh"
+        "docker/unified/build-image.sh",
+        "docker/unified/base-cuda.Dockerfile",
+        "docker/unified/runtime.Dockerfile"
       ],
       "matchDepNames": [
         "nvidia/cuda"
