@@ -58,9 +58,10 @@ type panel struct {
 }
 
 const (
-	minPanelWidth = 28
-	maxCols       = 3
-	panelHeight   = 9 // total box height including border + header
+	minPanelWidth   = 28
+	maxCols         = 3
+	panelHeight     = 9               // total box height including border + header
+	panelBodyHeight = panelHeight - 3 // header plus top and bottom borders
 )
 
 type model struct {
@@ -214,7 +215,7 @@ func (m *model) relayout() {
 		m.pw = 8
 	}
 
-	m.vp = viewport.New(viewport.WithWidth(m.pw), viewport.WithHeight(panelHeight-2))
+	m.vp = viewport.New(viewport.WithWidth(m.pw), viewport.WithHeight(panelBodyHeight))
 	m.ready = true
 }
 
@@ -329,11 +330,12 @@ func (m *model) renderPanel(p *panel, focused bool) string {
 	if focused {
 		bodyLines = m.vp.View()
 	} else {
-		bodyLines = tailLines(p.buf.String(), m.pw, panelHeight-2)
+		bodyLines = tailLines(p.buf.String(), m.pw, panelBodyHeight)
 	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left, header, bodyLines)
-	return style.Width(m.pw).Height(panelHeight - 2).Render(content)
+	return style.Width(m.pw + style.GetHorizontalBorderSize()).
+		Height(panelHeight - 2 + style.GetVerticalBorderSize()).Render(content)
 }
 
 func truncate(s string, w int) string {

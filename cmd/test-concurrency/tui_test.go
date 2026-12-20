@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 func TestTUI_ViewConfig(t *testing.T) {
@@ -20,6 +21,38 @@ func TestTUI_ViewConfig(t *testing.T) {
 	view := m.View()
 	if !strings.Contains(view.Content, "one") || !view.AltScreen || view.MouseMode != tea.MouseModeCellMotion {
 		t.Fatalf("ready view = %+v, want panel and terminal modes", view)
+	}
+}
+
+func TestTUI_PanelGeometry(t *testing.T) {
+	tests := []struct {
+		name   string
+		width  int
+		models []string
+	}{
+		{name: "two columns", width: 80, models: []string{"one", "two"}},
+		{name: "minimum panel width", width: minPanelWidth, models: []string{"one"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newModel(tt.models)
+			m.Update(tea.WindowSizeMsg{Width: tt.width, Height: 24})
+			for i, p := range m.panels {
+				p.model = strings.Repeat("x", m.pw-lipgloss.Width("[0] ")-lipgloss.Width(statusWaiting.String())-1)
+				panel := m.renderPanel(p, i == m.focused)
+				if got, want := lipgloss.Width(panel), m.pw+2; got != want {
+					t.Errorf("panel %d width = %d, want %d", i, got, want)
+				}
+				if got := lipgloss.Height(panel); got != panelHeight {
+					t.Errorf("panel %d height = %d, want %d", i, got, panelHeight)
+				}
+				lines := strings.Split(panel, "\n")
+				if len(lines) < 2 || !strings.Contains(lines[1], p.model) || !strings.Contains(lines[1], statusWaiting.String()) {
+					t.Errorf("panel %d header wrapped: lines %q", i, lines[:min(3, len(lines))])
+				}
+			}
+		})
 	}
 }
 
