@@ -39,20 +39,25 @@ func TestTUI_PanelGeometry(t *testing.T) {
 			m := newModel(tt.models)
 			m.Update(tea.WindowSizeMsg{Width: tt.width, Height: 24})
 			for i, p := range m.panels {
-				p.model = strings.Repeat("x", m.pw-lipgloss.Width("[0] ")-lipgloss.Width(statusWaiting.String())-1)
-				panel := m.renderPanel(p, i == m.focused)
-				if got, want := lipgloss.Width(panel), m.pw+2; got != want {
-					t.Errorf("panel %d width = %d, want %d", i, got, want)
-				}
-				if got := lipgloss.Height(panel); got != panelHeight {
-					t.Errorf("panel %d height = %d, want %d", i, got, panelHeight)
-				}
-				lines := strings.Split(panel, "\n")
-				if len(lines) < 2 || !strings.Contains(lines[1], p.model) || !strings.Contains(lines[1], statusWaiting.String()) {
-					t.Errorf("panel %d header wrapped: lines %q", i, lines[:min(3, len(lines))])
-				}
+				assertPanelGeometry(t, m, i, p)
 			}
 		})
+	}
+}
+
+func assertPanelGeometry(t *testing.T, m *model, i int, p *panel) {
+	t.Helper()
+	p.model = strings.Repeat("x", m.pw-lipgloss.Width("[0] ")-lipgloss.Width(statusWaiting.String())-1)
+	panel := m.renderPanel(p, i == m.focused)
+	if got, want := lipgloss.Width(panel), m.pw+2; got != want {
+		t.Errorf("panel %d width = %d, want %d", i, got, want)
+	}
+	if got := lipgloss.Height(panel); got != panelHeight {
+		t.Errorf("panel %d height = %d, want %d", i, got, panelHeight)
+	}
+	lines := strings.Split(panel, "\n")
+	if len(lines) < 2 || !strings.Contains(lines[1], p.model) || !strings.Contains(lines[1], statusWaiting.String()) {
+		t.Errorf("panel %d header wrapped: lines %q", i, lines[:min(3, len(lines))])
 	}
 }
 
