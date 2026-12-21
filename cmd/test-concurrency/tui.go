@@ -2,12 +2,13 @@ package main
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 type panelStatus int
@@ -49,7 +50,7 @@ type statusMsg struct {
 type panel struct {
 	idx     int
 	model   string
-	color   lipgloss.Color
+	color   color.Color
 	status  panelStatus
 	buf     strings.Builder
 	elapsed time.Duration
@@ -57,9 +58,10 @@ type panel struct {
 }
 
 const (
-	minPanelWidth = 28
-	maxCols       = 3
-	panelHeight   = 9 // total box height including border + header
+	minPanelWidth   = 28
+	maxCols         = 3
+	panelHeight     = 9               // total box height including border + header
+	panelBodyHeight = panelHeight - 3 // header plus top and bottom borders
 )
 
 type model struct {
@@ -75,7 +77,7 @@ type model struct {
 
 func newModel(models []string) *model {
 	// Assign a stable color per unique model name (by first appearance).
-	colorOf := map[string]lipgloss.Color{}
+	colorOf := map[string]color.Color{}
 	panels := make([]*panel, len(models))
 	for i, m := range models {
 		c, ok := colorOf[m]
@@ -98,7 +100,7 @@ func (m *model) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c", "esc":
 		return m, tea.Quit
@@ -115,8 +117,8 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-		if idx, ok := m.panelAt(msg.X, msg.Y); ok {
+	if click, ok := msg.(tea.MouseClickMsg); ok && click.Button == tea.MouseLeft {
+		if idx, ok := m.panelAt(click.X, click.Y); ok {
 			m.setFocus(idx)
 		}
 		return m, nil
@@ -159,7 +161,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		return m.handleWindowSize(msg)
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -213,7 +215,7 @@ func (m *model) relayout() {
 		m.pw = 8
 	}
 
-	m.vp = viewport.New(m.pw, panelHeight-2)
+	m.vp = viewport.New(viewport.WithWidth(m.pw), viewport.WithHeight(panelBodyHeight))
 	m.ready = true
 }
 
@@ -243,9 +245,12 @@ func (m *model) panelAt(x, y int) (int, bool) {
 	return 0, false
 }
 
-func (m *model) View() string {
+func (m *model) View() tea.View {
+	view := tea.NewView("loading...")
+	view.AltScreen = true
+	view.MouseMode = tea.MouseModeCellMotion
 	if !m.ready {
-		return "loading..."
+		return view
 	}
 
 	rows := []string{}
@@ -264,22 +269,23 @@ func (m *model) View() string {
 	grid := lipgloss.JoinVertical(lipgloss.Left, rows...)
 	footer := lipgloss.NewStyle().Faint(true).Render(
 		"tab/click: focus panel  •  wheel/↑↓/pgup/pgdn: scroll focused  •  q: quit")
-	return grid + "\n" + footer
+	view.SetContent(grid + "\n" + footer)
+	return view
 }
 
 // modelPalette gives each panel a distinct, readable color for its name.
-var modelPalette = []lipgloss.Color{
-	"39",  // blue
-	"213", // magenta
-	"214", // orange
-	"45",  // cyan
-	"141", // purple
-	"203", // salmon
-	"82",  // lime
-	"227", // light yellow
+var modelPalette = []color.Color{
+	lipgloss.Color("39"),  // blue
+	lipgloss.Color("213"), // magenta
+	lipgloss.Color("214"), // orange
+	lipgloss.Color("45"),  // cyan
+	lipgloss.Color("141"), // purple
+	lipgloss.Color("203"), // salmon
+	lipgloss.Color("82"),  // lime
+	lipgloss.Color("227"), // light yellow
 }
 
-func statusColor(s panelStatus) lipgloss.Color {
+func statusColor(s panelStatus) color.Color {
 	switch s {
 	case statusStreaming:
 		return lipgloss.Color("220") // yellow - active
@@ -324,11 +330,12 @@ func (m *model) renderPanel(p *panel, focused bool) string {
 	if focused {
 		bodyLines = m.vp.View()
 	} else {
-		bodyLines = tailLines(p.buf.String(), m.pw, panelHeight-2)
+		bodyLines = tailLines(p.buf.String(), m.pw, panelBodyHeight)
 	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left, header, bodyLines)
-	return style.Width(m.pw).Height(panelHeight - 2).Render(content)
+	return style.Width(m.pw + style.GetHorizontalBorderSize()).
+		Height(panelHeight - 2 + style.GetVerticalBorderSize()).Render(content)
 }
 
 func truncate(s string, w int) string {
