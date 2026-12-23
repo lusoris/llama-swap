@@ -17,18 +17,28 @@ import (
 )
 
 // connectWriter is a streaming ResponseWriter that is safe to read while the
-// handler writes. onFirstWrite, if set, runs before the first body write.
+// handler writes. onHeader, if set, runs when the handler first asks for the
+// headers, which is before it reads the history or subscribes. onFirstWrite, if
+// set, runs before the first body write.
 type connectWriter struct {
 	mu           sync.Mutex
 	header       http.Header
 	body         bytes.Buffer
+	headerOnce   sync.Once
+	onHeader     func()
 	first        sync.Once
 	onFirstWrite func()
 }
 
-func (w *connectWriter) Header() http.Header { return w.header }
-func (w *connectWriter) WriteHeader(int)     {}
-func (w *connectWriter) Flush()              {}
+func (w *connectWriter) WriteHeader(int) {}
+func (w *connectWriter) Flush()          {}
+
+func (w *connectWriter) Header() http.Header {
+	if w.onHeader != nil {
+		w.headerOnce.Do(w.onHeader)
+	}
+	return w.header
+}
 
 func (w *connectWriter) Write(b []byte) (int, error) {
 	if w.onFirstWrite != nil {
@@ -167,8 +177,9 @@ func stallPublishing(t *testing.T, log *logmon.Monitor) (lines []string, resume 
 	return lines, resume
 }
 
-// A line that is in the history but not yet published when the client connects
-// must arrive once, on both log endpoints.
+// A line that is in the history but not yet published when the client
+// subscribes must arrive once, on both log endpoints, whether it was written
+// before the client connected or while it was connecting.
 func TestServer_LogStreams_DoNotRepeatHistory(t *testing.T) {
 	for name, target := range map[string]string{
 		"logs stream": "/logs/stream/upstream",
@@ -178,7 +189,9 @@ func TestServer_LogStreams_DoNotRepeatHistory(t *testing.T) {
 			s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 			lines, resume := stallPublishing(t, s.logs.UpstreamLogs)
 
-			w := &connectWriter{}
+			const during = "written-during-connect;"
+			lines = append(lines, during)
+			w := &connectWriter{onHeader: func() { mustWrite(t, s.logs.UpstreamLogs, during) }}
 			startStream(t, s, target, w)
 			if !w.waitFor(lines[len(lines)-1]) {
 				t.Fatal("history missing")

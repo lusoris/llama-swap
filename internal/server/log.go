@@ -95,7 +95,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 
 	_, skipHistory := r.URL.Query()["no-history"]
 	if !skipHistory && len(history) != 0 {
-		if _, err := w.Write(history); err != nil {
+		if _, err := w.Write(history); err != nil { // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, Semgrep_go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- text/plain with nosniff, no HTML; category D, added 2026-12-23
 			return
 		}
 		flusher.Flush()
