@@ -59,7 +59,7 @@ func (s *Server) getLogger(logMonitorID string) (*logmon.Monitor, error) {
 // handleLogStream tails a log monitor: it writes the history then streams live
 // log data until the client disconnects or the server shuts down.
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := streamFlusher(w)
 	if !ok {
 		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
 		return
@@ -159,6 +159,18 @@ func (sr *statusRecorder) Write(b []byte) (int, error) {
 	n, err := sr.ResponseWriter.Write(b)
 	sr.size += n
 	return n, err
+}
+
+// streamFlusher returns the flusher of w, or false when w cannot stream. A
+// statusRecorder always has a Flush method, so the writer it wraps decides.
+func streamFlusher(w http.ResponseWriter) (http.Flusher, bool) {
+	if sr, ok := w.(*statusRecorder); ok {
+		if _, ok := sr.ResponseWriter.(http.Flusher); !ok {
+			return nil, false
+		}
+	}
+	f, ok := w.(http.Flusher)
+	return f, ok
 }
 
 func (sr *statusRecorder) Flush() {

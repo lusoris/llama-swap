@@ -567,8 +567,8 @@ func TestServer_APIMCP_ToolsListSpansProviders(t *testing.T) {
 	}
 	// A stateless server can never push notifications/tools/list_changed, so
 	// the cache hint is how clients know when to re-poll.
-	if result.TTLMs != toolListTTLMs {
-		t.Errorf("ttlMs = %d, want the re-poll hint %d", result.TTLMs, toolListTTLMs)
+	if result.TTLMs != 60_000 {
+		t.Errorf("ttlMs = %d, want 60000, the one-minute re-poll hint", result.TTLMs)
 	}
 	if result.CacheScope != "public" {
 		t.Errorf("cacheScope = %q, want public", result.CacheScope)

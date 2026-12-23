@@ -9,7 +9,7 @@ rules:
                   - pattern: |
                       $W.Header().$SET($...ARGS)
                       ...
-                      $F, $OK := $W.(http.Flusher)
+                      $F, $OK := $CHECK
                       ...
                       if !$OK {
                         ...
@@ -20,7 +20,7 @@ rules:
                       ...
                       $HDR.$SET($...ARGS)
                       ...
-                      $F, $OK := $W.(http.Flusher)
+                      $F, $OK := $CHECK
                       ...
                       if !$OK {
                         ...
@@ -38,12 +38,17 @@ rules:
           - pattern: |
               setSSEHeaders($W)
               ...
-              $F, $OK := $W.(http.Flusher)
+              $F, $OK := $CHECK
               ...
               if !$OK {
                 ...
                 return
               }
+      # The check is the type assertion, or the helper that looks through the
+      # access-log wrapper.
+      - metavariable-regex:
+          metavariable: $CHECK
+          regex: ^(.*\.\(http\.Flusher\)|streamFlusher\(.*\))$
     message: >-
       stream headers are set before the http.Flusher check, so they ride along
       on the error answer. fix: check http.Flusher first, then set them.
@@ -60,11 +65,16 @@ rules:
           }
       - metavariable-regex:
           metavariable: $FAIL
-          regex: ^(Fatal|Fatalf|Error|Errorf)$
+          regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+      # An exact comparison in the same condition already rejects wrong values.
+      - pattern-not: |
+          if <... $GOT != $WANT ...> {
+            ...
+          }
       # A process id has no expected value to compare with.
       - metavariable-regex:
           metavariable: $GOT
-          regex: ^(?!.*(?i:pid)$)
+          regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
     message: >-
       only the sign of the result is checked, so a wrong positive value passes.
       fix: compare with the exact expected value.
@@ -76,58 +86,98 @@ rules:
 
   - id: go-test-negative-only-flush
     patterns:
-      - pattern: |
-          if $W.Flushed {
-            ...
-            $T.$FAIL(...)
-            ...
-          }
       - metavariable-regex:
           metavariable: $FAIL
-          regex: ^(Fatal|Fatalf|Error|Errorf)$
-      # Only the write count of the same writer proves the attempt; a status
-      # check or err != nil does not. The field is named, not matched, because
-      # semgrep cannot constrain a metavariable inside pattern-not-inside.
-      - pattern-not-inside: |
-          func $NAME(...) {
-            ...
-            if $W.writes != $WANT {
-              ...
-              $U.Fatal(...)
-              ...
-            }
-            ...
-          }
-      - pattern-not-inside: |
-          func $NAME(...) {
-            ...
-            if $W.writes != $WANT {
-              ...
-              $U.Fatalf(...)
-              ...
-            }
-            ...
-          }
-      - pattern-not-inside: |
-          func $NAME(...) {
-            ...
-            if $W.writes != $WANT {
-              ...
-              $U.Error(...)
-              ...
-            }
-            ...
-          }
-      - pattern-not-inside: |
-          func $NAME(...) {
-            ...
-            if $W.writes != $WANT {
-              ...
-              $U.Errorf(...)
-              ...
-            }
-            ...
-          }
+          regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+      - pattern-either:
+          # Only the write count of the same writer proves the attempt; a
+          # status check or err != nil does not. The methods are listed
+          # because semgrep cannot constrain a metavariable inside
+          # pattern-not-inside.
+          - patterns:
+              # Here, not above, so that $W names the same writer below.
+              - pattern: |
+                  if $W.Flushed {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fatal(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fatalf(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Error(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Errorf(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fail(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.FailNow(...)
+                      ...
+                    }
+                    ...
+                  }
+          # A count of zero proves the opposite: nothing was written.
+          - patterns:
+              - pattern: |
+                  if $W.Flushed {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - pattern-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != 0 {
+                      ...
+                    }
+                    ...
+                  }
     message: >-
       the test only asserts that nothing was flushed, which also holds when the
       write was never attempted. fix: count the attempts in a writes field of

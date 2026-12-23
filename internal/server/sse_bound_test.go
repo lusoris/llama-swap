@@ -121,9 +121,11 @@ func TestServer_LogStreamErrorsCarryNoStreamHeaders(t *testing.T) {
 		name      string
 		monitor   string
 		noFlusher bool
+		logged    bool
 		want      int
 	}{
 		{name: "no flusher", noFlusher: true, want: http.StatusInternalServerError},
+		{name: "no flusher behind the access log", noFlusher: true, logged: true, want: http.StatusInternalServerError},
 		{name: "unknown monitor", monitor: "no-such-model", want: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,6 +138,9 @@ func TestServer_LogStreamErrorsCarryNoStreamHeaders(t *testing.T) {
 			var w http.ResponseWriter = rec
 			if tc.noFlusher {
 				w = noFlushWriter{rec}
+			}
+			if tc.logged {
+				w = &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			}
 			s.handleLogStream(w, req)
 

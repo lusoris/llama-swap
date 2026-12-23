@@ -511,6 +511,158 @@ func TestFlushedThenCode(t *testing.T) {
 		t.Fatalf("status %d", w.Code)
 	}
 }
+
+func lowerCacheFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	w.Header().Set("cache-control", "no-cache")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func lowerTypeFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	w.Header().Set("content-type", "text/event-stream")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func helperCheckFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	w.Header().Set("X-Accel-Buffering", "no")
+	f, ok := streamFlusher(w)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func otherCheck(w http.ResponseWriter, m map[string]int) {
+	// ok: go-stream-headers-before-flusher-check
+	w.Header().Set("Connection", "close")
+	n, ok := m["n"]
+	if !ok {
+		return
+	}
+	use(n)
+}
+
+func TestSignFail(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.Fail()
+	}
+}
+
+func TestSignFailNow(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.FailNow()
+	}
+}
+
+func TestSignAndExact(t *testing.T) {
+	n := count()
+	// ok: go-test-sign-only-result
+	if n <= 0 || n != 7 {
+		t.Fatalf("got %d", n)
+	}
+}
+
+func TestSignAndOtherExact(t *testing.T) {
+	n, m := counts()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 || m != 7 {
+		t.Fatalf("got %d, %d", n, m)
+	}
+}
+
+func TestRapid(t *testing.T) {
+	rapid := count()
+	// ruleid: go-test-sign-only-result
+	if rapid <= 0 {
+		t.Fatal("sign")
+	}
+}
+
+func TestProcessID(t *testing.T) {
+	processID := start()
+	// ok: go-test-sign-only-result
+	if processID <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	if cmd.Process.Pid <= 0 {
+		t.Fatal("no process")
+	}
+}
+
+func TestFlushedFail(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fail()
+	}
+}
+
+func TestFlushedFailNow(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.FailNow()
+	}
+}
+
+func TestAttemptedFailNow(t *testing.T) {
+	w := send()
+	if w.writes != 1 {
+		t.FailNow()
+	}
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestAttemptedFail(t *testing.T) {
+	w := send()
+	if w.writes != 1 {
+		t.Fail()
+	}
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestOtherWriterCounted(t *testing.T) {
+	w, other := sendBoth()
+	if other.writes != 1 {
+		t.Fatal("write not attempted")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestZeroWrites(t *testing.T) {
+	w := send()
+	if w.writes != 0 {
+		t.Fatal("written")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
 GO
 } > "$plant/review-lessons-go.go"
 
