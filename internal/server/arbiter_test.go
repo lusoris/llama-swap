@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,46 @@ func fixedGpuProbe(stats []perf.GpuStat) gpuProbe {
 	}
 }
 
+func TestServer_ArbiterProbe_MeasuredBeforeReadyStaysReserved(t *testing.T) {
+	measured := time.Now().Add(-2 * time.Second).Truncate(time.Millisecond)
+	readyAt := time.Now().Add(-time.Second)
+	rows := []string{
+		fmt.Sprintf("0, GPU0, GPU-0, 60, 10, 0, 10000, 50, 100, %s, 2", measured.Format("2006/01/02 15:04:05.000")),
+		fmt.Sprintf("1, GPU1, GPU-1, 60, 10, 1000, 10000, 50, 100, %s, 2", measured.Format("2006/01/02 15:04:05.000")),
+	}
+	stats := make([]perf.GpuStat, 0, 2)
+	for _, row := range rows {
+		stat := perf.ParseNvidiaSmiLine(row)
+		require.NotNil(t, stat)
+		stats = append(stats, *stat)
+	}
+	p := fixedGpuProbe(stats)
+	p.now = time.Now
+	a := router.NewArbiter(p)
+	first, err := a.Place(t.Context(), "loading")
+	require.NoError(t, err)
+	require.Equal(t, "GPU-0", first.Device)
+	a.Loaded("loading", first.Device, 8000, readyAt)
+	second, err := a.Place(t.Context(), "next")
+	require.NoError(t, err)
+	assert.Equal(t, "GPU-1", second.Device)
+}
+
+// A busy first GPU and an idle second one, read as nvidia-smi prints them: the
+// idle one is chosen.
+func TestServer_ArbiterProbe_TwoGPURoundPlacesOnIdle(t *testing.T) {
+	stamp := time.Now().Add(-time.Second).Format("2006/01/02 15:04:05.000")
+	input := strings.NewReader(fmt.Sprintf("0, GPU0, GPU-0, 60, 10, 9000, 10000, 50, 100, %s, 2\n1, GPU1, GPU-1, 60, 10, 1000, 10000, 50, 100, %s, 2\n", stamp, stamp))
+	ch := make(chan []perf.GpuStat, 2)
+	require.NoError(t, perf.ReadNvidiaSmiRounds(t.Context(), input, 5*time.Second, ch, nil))
+	require.Len(t, ch, 1, "one snapshot for the round")
+	p := fixedGpuProbe(<-ch)
+	p.now = time.Now
+	placed, err := router.NewArbiter(p).Place(t.Context(), "cold")
+	require.NoError(t, err)
+	assert.Equal(t, "GPU-1", placed.Device)
+}
+
 // Only measured, fresh devices join the pool; a device without a total, with
 // impossible numbers or with an old or missing sample is left out.
 func TestServer_ArbiterProbe_OmitsUnreadableAndStale(t *testing.T) {
@@ -38,6 +79,7 @@ func TestServer_ArbiterProbe_OmitsUnreadableAndStale(t *testing.T) {
 		{ID: 3, UUID: "over", MemUsedMB: 9, MemTotalMB: 8, Timestamp: fresh},
 		{ID: 4, UUID: "stale", MemUsedMB: 0, MemTotalMB: 8000, Timestamp: arbiterNow.Add(-time.Minute)},
 		{ID: 5, UUID: "unstamped", MemUsedMB: 0, MemTotalMB: 8000},
+		{ID: 6, UUID: "future", MemUsedMB: 0, MemTotalMB: 8000, Timestamp: arbiterNow.Add(time.Second)},
 	})
 
 	devs, err := probe.Devices(context.Background())
@@ -46,6 +88,15 @@ func TestServer_ArbiterProbe_OmitsUnreadableAndStale(t *testing.T) {
 		{ID: "GPU-aaaa", Name: "RTX 4090", TotalMB: 24000, FreeMB: 20000, Sampled: fresh, UUID: "GPU-aaaa"},
 		{ID: "gpu1", Name: "Intel GPU 0xe20b (xe)", TotalMB: 12000, FreeMB: 11000, Sampled: fresh},
 	}, devs)
+}
+
+func TestServer_ArbiterProbe_OmitsUnreadableUsedMemory(t *testing.T) {
+	stat := perf.ParseNvidiaSmiLine("0, NVIDIA GPU, GPU-123, 65, 80, N/A, 10240, 75, 250")
+	require.NotNil(t, stat)
+	stat.Timestamp = arbiterNow
+	devs, err := fixedGpuProbe([]perf.GpuStat{*stat}).Devices(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, devs)
 }
 
 // intelProbe is a probe whose host lists the given Intel GPU addresses.

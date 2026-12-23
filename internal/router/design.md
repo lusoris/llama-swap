@@ -117,8 +117,8 @@ Because `StartSwap` returned immediately, `OnRequest` returns too, and the run
 loop is free to pick up the next event — another request, a serve-done, an
 unload — while `doSwap` runs in the background.
 
-The swap's eventual result comes back as just another event: when `doSwap`
-finishes it posts a `SwapDone` onto `swapDoneCh`, which the run loop delivers as
+The swap result comes back as another event: when `doSwap` reaches ready or
+the start fails, it posts a `SwapDone` onto `swapDoneCh`. The run loop delivers it as
 `OnSwapDone`. So a slow load never blocks the run loop; it brackets it with two
 quick events (`OnRequest` to start, `OnSwapDone` to finish) and everything in
 between is handled normally.
@@ -140,6 +140,13 @@ Move that decision into the process instead. Getting this wrong is what caused
 issue #946: a request arriving during a TTL unload saw `StateStopping`, skipped
 the start, and then waited forever on a process nobody was going to start —
 which wedged that model's swap slot and hung every later request for it.
+
+With placement on (see `arbiter.md`) `doSwap` reads the state once, to skip the
+device choice for a model that is already ready. That read gates no start: the
+model is confirmed through `WaitReady`, and if it stopped meanwhile the swap
+goes on to placement and `EnsureReadyWithEnv`, which decides as above. After a
+start the swap reports `SwapDone` at ready and the same goroutine then measures
+the memory footprint, so the request does not wait for that reading.
 
 ### In-flight tracking and `trackedServe`
 
@@ -318,11 +325,12 @@ Method by method, as implemented in `base.go`:
   in-flight contract above). This is the one `Effects` method whose return value
   carries state-machine significance.
 
-- **`StopProcesses(timeout, ids)`** — stop processes in parallel and **block**
-  until all have stopped. Used by `OnUnload` so an admin `Unload` call can
-  guarantee the process is dead by the time it returns. (Note `StartSwap` is
-  async but `StopProcesses` is sync — the difference is deliberate and tied to
-  the caller's expectations.)
+- **`StopProcesses(timeout, ids)`** — cancel and join each named swap, wait up to
+  `timeout` for the evictions it had begun, then stop
+  processes in parallel and **block** until all `Stop` calls return. A reservation
+  is released only when its `Stop` call has returned and `State` is `StateStopped`.
+  Used by `OnUnload` so an admin `Unload` call waits for stop completion. (Note
+  `StartSwap` is async but `StopProcesses` is sync.)
 
 A useful way to hold it in your head: `Effects` is the scheduler's syscall
 table. The scheduler is a pure state machine; `Effects` is how it touches the
@@ -389,7 +397,7 @@ What each method must do:
 
 - **`OnServeDone(ev)`** — decrement the model's in-flight count; when it hits zero, re-examine the queue. Do **not** clear in-flight counts by hand; the handlers post their own `ServeDoneEvent`s on return.
 
-- **`OnUnload(targets, timeout)`** — error out any waiters or queued requests for the unloaded models, call `Effects.StopProcesses` (synchronously — the admin caller relies on the process being dead afterwards), then re-examine the queue.
+- **`OnUnload(targets, timeout)`** — error out any waiters or queued requests for the unloaded models, call `Effects.StopProcesses` (synchronously — the admin caller relies on the swap having ended and the process being dead afterwards), then re-examine the queue.
 
 - **`OnShutdown(err)`** — error out every waiter you still hold (active swap waiters and queued requests). Don't touch processes; teardown is `baseRouter`'s job.
 

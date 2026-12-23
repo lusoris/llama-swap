@@ -11,6 +11,13 @@ import (
 	"testing"
 )
 
+// The hand-written config is small, so cap every package rule scan.
+const maxRenovatePackageRules = 64
+
+// maxHoldRuleKeys bounds the raw-key scan of a hold rule; a valid hold has
+// at most six keys.
+const maxHoldRuleKeys = 16
+
 type renovateConfig struct {
 	CustomManagers []renovateCustomManager `json:"customManagers"`
 	PackageRules   []renovatePackageRule   `json:"packageRules"`
@@ -37,6 +44,28 @@ type renovatePackageRule struct {
 	Constraints       map[string]string `json:"constraints"`
 	AllowedVersions   string            `json:"allowedVersions"`
 	Enabled           *bool             `json:"enabled"`
+	raw               map[string]json.RawMessage
+}
+
+// Preserve keys that the typed rule does not model, including future selectors.
+func (rule *renovatePackageRule) UnmarshalJSON(data []byte) error {
+	type plainRule renovatePackageRule
+	var decoded plainRule
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode Renovate package rule: %w", err)
+	}
+	if err := json.Unmarshal(data, &decoded.raw); err != nil {
+		return fmt.Errorf("decode Renovate package rule keys: %w", err)
+	}
+	*rule = renovatePackageRule(decoded)
+	return nil
+}
+
+func checkRenovateRuleCount(rules []renovatePackageRule) error {
+	if len(rules) > maxRenovatePackageRules {
+		return fmt.Errorf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
+	}
+	return nil
 }
 
 func loadRenovateConfig(t *testing.T, path string) renovateConfig {
@@ -66,6 +95,9 @@ func findCUDAManager(t *testing.T, cfg renovateConfig) renovateCustomManager {
 
 func findCUDAPackageRule(t *testing.T, cfg renovateConfig) (renovatePackageRule, int) {
 	t.Helper()
+	if err := checkRenovateRuleCount(cfg.PackageRules); err != nil {
+		t.Fatal(err)
+	}
 	for idx, rule := range cfg.PackageRules {
 		if slices.Contains(rule.MatchFileNames, "docker/unified/build-image.sh") &&
 			slices.Contains(rule.MatchDepNames, "nvidia/cuda") {
@@ -251,19 +283,152 @@ func checkUpdateTypesExact(t *testing.T, ruleIdx int, matchUpdateTypes []string)
 
 func checkNoOtherRuleDisablesDigest(t *testing.T, cfg renovateConfig, ruleIdx int) {
 	t.Helper()
+	if err := checkRenovateRuleCount(cfg.PackageRules); err != nil {
+		t.Fatal(err)
+	}
 	for i, otherRule := range cfg.PackageRules {
 		if i == ruleIdx {
 			continue
 		}
-		if slices.Contains(otherRule.MatchFileNames, "docker/unified/build-image.sh") {
-			if otherRule.Enabled != nil && !*otherRule.Enabled {
-				if slices.Contains(otherRule.MatchUpdateTypes, "digest") {
-					t.Errorf("other packageRule[%d] (%q) matches docker/unified/build-image.sh and disables digest updates",
-						i, otherRule.Description)
-				}
-			}
+		if file := digestDisabledCUDAFile(otherRule); file != "" {
+			t.Errorf("other packageRule[%d] (%q) may disable digest updates for %s: no selector proves it cannot match", i, otherRule.Description, file)
 		}
 	}
+}
+
+func digestDisabledCUDAFile(rule renovatePackageRule) string {
+	if rule.Enabled == nil || *rule.Enabled || isPraetorEngineRule(rule) {
+		return ""
+	}
+	if updateTypesExcludeDigest(rule.MatchUpdateTypes) {
+		return ""
+	}
+	if literalSelectorExcludes(rule.MatchDepNames, "nvidia/cuda") ||
+		literalSelectorExcludes(rule.MatchPackageNames, "nvidia/cuda") {
+		return ""
+	}
+	for _, file := range cudaHoldFiles {
+		if !literalSelectorExcludes(rule.MatchFileNames, file) {
+			return file
+		}
+	}
+	return ""
+}
+
+func updateTypesExcludeDigest(updateTypes []string) bool {
+	return len(updateTypes) != 0 && !slices.Contains(updateTypes, "digest") &&
+		!slices.Contains(updateTypes, "pinDigest")
+}
+
+func literalSelectorExcludes(selectors []string, value string) bool {
+	if len(selectors) == 0 {
+		return false
+	}
+	for _, selector := range selectors {
+		if !isPlainSelectorLiteral(selector) || strings.EqualFold(selector, value) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainSelectorLiteral(selector string) bool {
+	if selector == "" || strings.ContainsAny(selector, `*?[]{}()!+@\,`) ||
+		strings.HasPrefix(selector, "/") || strings.HasSuffix(selector, "/") ||
+		strings.Contains(selector, "//") {
+		return false
+	}
+	for _, segment := range strings.Split(selector, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRenovate_DisabledDigestRuleSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule renovatePackageRule
+		want bool
+	}{
+		{"no_update_types", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}}, true},
+		{"file_double_slash_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker//unified/**"}}, true},
+		{"file_parent_segment_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/../docker/unified/**"}}, true},
+		{"file_nonmatching_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/**"}}, true},
+		{"dependency_nonmatching_glob", renovatePackageRule{Enabled: new(false), MatchDepNames: []string{"al*"}}, true},
+		{"praetor_engine", renovatePackageRule{Enabled: new(false), MatchPackageNames: []string{"cordanaLLM/praetor/**"}}, false},
+		{"devcontainer", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{".devcontainer/devcontainer.json"}}, false},
+		{"npm_renovate_config", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"renovate.json"}, MatchDepNames: []string{"npm"}}, false},
+		{"glob_file_other_dependency", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker//unified/**"}, MatchDepNames: []string{"alpine"}}, false},
+		{"major_only", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}, MatchUpdateTypes: []string{"major"}}, false},
+		{"negative_file", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/**", "!docker/unified/**"}}, true},
+		{"file_nonmatching_regex", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{`/^ui\//`}}, true},
+		{"file_uppercase_exact", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"DOCKER/UNIFIED/RUNTIME.DOCKERFILE"}}, true},
+		{"file_mixed_literal_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/package.json", "ui/**"}}, true},
+		{"file_plain_double_slash", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui//package.json"}}, true},
+		{"file_plain_parent_segment", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/../package.json"}}, true},
+		{"file_trailing_slash", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/"}}, true},
+		{"file_dot_segment", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/./package.json"}}, true},
+		{"file_comma", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui,package.json"}}, true},
+		{"package_other_literal", renovatePackageRule{Enabled: new(false), MatchPackageNames: []string{"alpine"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := digestDisabledCUDAFile(tc.rule) != ""
+			if got != tc.want {
+				t.Errorf("digestDisabledCUDAFile() flagged = %t; want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+var cudaHoldFiles = []string{
+	"docker/unified/build-image.sh",
+	"docker/unified/base-cuda.Dockerfile",
+	"docker/unified/runtime.Dockerfile",
+}
+
+func checkCUDAHoldFiles(rule renovatePackageRule) error {
+	if len(rule.MatchFileNames) != len(cudaHoldFiles) {
+		return fmt.Errorf("CUDA hold matches %d files, want %d: %v", len(rule.MatchFileNames), len(cudaHoldFiles), rule.MatchFileNames)
+	}
+	for _, file := range cudaHoldFiles {
+		if !slices.Contains(rule.MatchFileNames, file) {
+			return fmt.Errorf("CUDA hold missing %s", file)
+		}
+	}
+	return nil
+}
+
+func TestRenovate_CUDAHoldCoversDefaults(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	rule, ruleIdx := findCUDAPackageRule(t, cfg)
+
+	t.Run("AllFiles", func(t *testing.T) {
+		if err := checkCUDAHoldFiles(rule); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkReviewedDisablingRules(cfg.PackageRules); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, missing := range cudaHoldFiles[1:] {
+		t.Run("Missing_"+missing, func(t *testing.T) {
+			withoutFile := rule
+			withoutFile.MatchFileNames = slices.DeleteFunc(slices.Clone(rule.MatchFileNames), func(file string) bool {
+				return file == missing
+			})
+			if err := checkCUDAHoldFiles(withoutFile); err == nil {
+				t.Fatalf("CUDA hold missing %s passed", missing)
+			}
+		})
+	}
+
+	t.Run("DigestAllowed", func(t *testing.T) {
+		checkUpdateTypesExact(t, ruleIdx, rule.MatchUpdateTypes)
+		checkNoOtherRuleDisablesDigest(t, cfg, ruleIdx)
+	})
 }
 
 func TestRenovateCUDAPolicyDigestOnly(t *testing.T) {
@@ -443,6 +608,9 @@ func TestUnifiedDocker_CUDADefaultsMatchBuildScript(t *testing.T) {
 }
 
 func checkNpmArtifactStepPinnedBelow12(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	var matchingIndices []int
 	for idx, r := range rules {
 		if slices.Contains(r.MatchManagers, "npm") && r.Constraints != nil && r.Constraints["npm"] == ">=11 <12" {
@@ -459,6 +627,9 @@ func checkNpmArtifactStepPinnedBelow12(rules []renovatePackageRule) error {
 }
 
 func checkGoDirectiveBumped(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	var matchingIndices []int
 	for idx, rule := range rules {
 		if slices.Contains(rule.MatchManagers, "gomod") &&
@@ -583,7 +754,10 @@ func TestRenovate_NpmArtifactStepPinnedBelow12(t *testing.T) {
 	})
 }
 
-func findMatchingSemgrepPythonRules(rules []renovatePackageRule) []renovatePackageRule {
+func findMatchingSemgrepPythonRules(rules []renovatePackageRule) ([]renovatePackageRule, error) {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return nil, err
+	}
 	var matching []renovatePackageRule
 	for _, rule := range rules {
 		if slices.Contains(rule.MatchFileNames, ".github/workflows/semgrep.yml") &&
@@ -591,7 +765,7 @@ func findMatchingSemgrepPythonRules(rules []renovatePackageRule) []renovatePacka
 			matching = append(matching, rule)
 		}
 	}
-	return matching
+	return matching, nil
 }
 
 func validateSemgrepPythonRule(rule renovatePackageRule) error {
@@ -605,6 +779,9 @@ func validateSemgrepPythonRule(rule renovatePackageRule) error {
 }
 
 func detectWrongFileSemgrepPythonRule(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
 	for _, rule := range rules {
 		if slices.Contains(rule.MatchDepNames, "python") &&
 			!slices.Contains(rule.MatchFileNames, ".github/workflows/semgrep.yml") {
@@ -615,7 +792,10 @@ func detectWrongFileSemgrepPythonRule(rules []renovatePackageRule) error {
 }
 
 func checkSemgrepPythonRule(rules []renovatePackageRule) (renovatePackageRule, error) {
-	matching := findMatchingSemgrepPythonRules(rules)
+	matching, err := findMatchingSemgrepPythonRules(rules)
+	if err != nil {
+		return renovatePackageRule{}, err
+	}
 	if len(matching) > 1 {
 		return renovatePackageRule{}, fmt.Errorf("duplicate: found %d matching rules", len(matching))
 	}
@@ -785,4 +965,378 @@ func TestRenovate_SemgrepWorkflowPythonHeldBelow315(t *testing.T) {
 	t.Run("WorkflowPythonVersionBelow315", func(t *testing.T) {
 		testWorkflowPythonVersionBelow315(t)
 	})
+}
+
+func findRenovateHold(rules []renovatePackageRule, manager, file, dep string) (int, error) {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return -1, err
+	}
+	hold := -1
+	count := 0
+	for i, rule := range rules {
+		if slices.Equal(rule.MatchManagers, []string{manager}) &&
+			slices.Equal(rule.MatchFileNames, []string{file}) &&
+			slices.Equal(rule.MatchDepNames, []string{dep}) {
+			hold = i
+			count++
+		}
+	}
+	if count != 1 {
+		return -1, fmt.Errorf("expected one %s rule for %s in %s, found %d", manager, dep, file, count)
+	}
+	if len(rules[hold].raw) > maxHoldRuleKeys {
+		return -1, fmt.Errorf("%s hold has %d keys, more than %d", dep, len(rules[hold].raw), maxHoldRuleKeys)
+	}
+	for key := range rules[hold].raw {
+		switch key {
+		case "description", "matchManagers", "matchFileNames", "matchDepNames", "enabled", "allowedVersions":
+		default:
+			return -1, fmt.Errorf("%s hold must omit %s", dep, key)
+		}
+	}
+	return hold, nil
+}
+
+func findNpmHold(rules []renovatePackageRule) (int, error) {
+	return findRenovateHold(rules, "renovate-config", "renovate.json", "npm")
+}
+
+func findTypescriptHold(rules []renovatePackageRule) (int, error) {
+	return findRenovateHold(rules, "npm", "ui/package.json", "typescript")
+}
+
+// Later matching rules can override earlier settings. Only the other exact hold may follow.
+// https://docs.renovatebot.com/configuration-options/#packagerules
+func checkRenovateHoldOrder(rules []renovatePackageRule, hold int, findOther func([]renovatePackageRule) (int, error)) error {
+	next := hold + 1
+	if next == len(rules) {
+		return nil
+	}
+	other, err := findOther(rules)
+	if err != nil {
+		return fmt.Errorf("packageRules[%d] follows hold at index %d: %w", next, hold, err)
+	}
+	if next == other {
+		next++
+	}
+	if next < len(rules) {
+		return fmt.Errorf("packageRules[%d] is not a hold and follows hold at index %d", next, hold)
+	}
+	return nil
+}
+
+func checkRenovateConfigNpmHoldNotBumped(rules []renovatePackageRule) error {
+	idx, err := findNpmHold(rules)
+	if err != nil {
+		return err
+	}
+	rule := rules[idx]
+	if rule.Enabled == nil || *rule.Enabled {
+		return fmt.Errorf("npm constraint updates in renovate.json must have enabled=false")
+	}
+	return checkRenovateHoldOrder(rules, idx, findTypescriptHold)
+}
+
+func checkUITypescriptSkips70(rules []renovatePackageRule) error {
+	idx, err := findTypescriptHold(rules)
+	if err != nil {
+		return err
+	}
+	rule := rules[idx]
+	if rule.AllowedVersions != `!/^7\.0\./` {
+		return fmt.Errorf("UI TypeScript allowedVersions = %q, want to exclude only 7.0.x", rule.AllowedVersions)
+	}
+	if rule.Enabled != nil && !*rule.Enabled {
+		return fmt.Errorf("UI TypeScript updates must remain enabled outside 7.0.x")
+	}
+	if err := checkReviewedDisablingRules(rules); err != nil {
+		return err
+	}
+	return checkRenovateHoldOrder(rules, idx, findNpmHold)
+}
+
+// reviewedDisablingRules lists, by their match selectors, the rules allowed
+// to set enabled=false. A new disabling rule could switch the TypeScript hold
+// off without the hold noticing, so it fails here until reviewed and listed.
+// The praetor engine rule is recognised by shape (only matchPackageNames, all
+// naming praetor) because praetorctl adopt owns its package list.
+var reviewedDisablingRules = []string{
+	`{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}`,
+	`{"matchDepNames":["nvidia/cuda"],"matchFileNames":["docker/unified/build-image.sh","docker/unified/base-cuda.Dockerfile","docker/unified/runtime.Dockerfile"],"matchUpdateTypes":["major","minor","patch"]}`,
+	`{"matchDepNames":["npm"],"matchFileNames":["renovate.json"],"matchManagers":["renovate-config"]}`,
+}
+
+func checkReviewedDisablingRules(rules []renovatePackageRule) error {
+	if err := checkRenovateRuleCount(rules); err != nil {
+		return err
+	}
+	for i, rule := range rules {
+		if rule.Enabled == nil || *rule.Enabled || isPraetorEngineRule(rule) {
+			continue
+		}
+		sig, err := ruleSelectorSignature(rule)
+		if err != nil {
+			return fmt.Errorf("packageRules[%d]: %w", i, err)
+		}
+		if !slices.Contains(reviewedDisablingRules, sig) {
+			return fmt.Errorf("packageRules[%d] sets enabled=false and is not a reviewed disabling rule: %s", i, sig)
+		}
+	}
+	return nil
+}
+
+func isPraetorEngineRule(rule renovatePackageRule) bool {
+	if len(rule.MatchPackageNames) == 0 || len(rule.raw) > maxHoldRuleKeys ||
+		len(rule.MatchManagers)+len(rule.MatchFileNames)+len(rule.MatchDepNames)+len(rule.MatchDepTypes)+len(rule.MatchUpdateTypes) > 0 {
+		return false
+	}
+	for key := range rule.raw {
+		if strings.HasPrefix(key, "match") && key != "matchPackageNames" {
+			return false
+		}
+	}
+	if len(rule.MatchPackageNames) > maxHoldRuleKeys {
+		return false
+	}
+	for _, name := range rule.MatchPackageNames {
+		if !praetorEnginePackage.MatchString(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// praetorEnginePackage matches the engine's module and repository names as
+// praetorctl adopt writes them: an optional github.com/ host, a known owner,
+// praetor, and either nothing, the /** subtree or one /cmd/<name> binary.
+var praetorEnginePackage = regexp.MustCompile(`^(github\.com/)?(cordanaLLM|tekmora)/praetor(/\*\*|/cmd/[a-z]+)?$`)
+
+func ruleSelectorSignature(rule renovatePackageRule) (string, error) {
+	if len(rule.raw) > maxHoldRuleKeys {
+		return "", fmt.Errorf("rule has %d keys, more than %d", len(rule.raw), maxHoldRuleKeys)
+	}
+	selectors := make(map[string]any, len(rule.raw))
+	for key, value := range rule.raw {
+		if !strings.HasPrefix(key, "match") {
+			continue
+		}
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
+			return "", fmt.Errorf("decode %s: %w", key, err)
+		}
+		selectors[key] = decoded
+	}
+	data, err := json.Marshal(selectors)
+	if err != nil {
+		return "", fmt.Errorf("encode selectors: %w", err)
+	}
+	return string(data), nil
+}
+
+func runHoldOrderCases(t *testing.T, check func([]renovatePackageRule) error, rules []renovatePackageRule) {
+	t.Helper()
+	if len(rules) < 2 {
+		t.Fatal("expected both holds in renovate.json")
+	}
+	extra := renovatePackageRule{MatchPackageNames: []string{"@(typescript|other)"}, AllowedVersions: "<8"}
+	t.Run("before_holds", func(t *testing.T) {
+		if err := check(slices.Insert(slices.Clone(rules), len(rules)-2, extra)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("after_holds", func(t *testing.T) {
+		err := check(append(slices.Clone(rules), extra))
+		want := fmt.Sprintf("packageRules[%d]", len(rules))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want first non-hold at %s", err, want)
+		}
+	})
+}
+
+func TestRenovate_RuleBetweenHolds(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	npm, err := findNpmHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := findTypescriptHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated := renovatePackageRule{MatchManagers: []string{"gomod"}, Enabled: new(false)}
+	err = checkRenovateConfigNpmHoldNotBumped([]renovatePackageRule{rules[npm], unrelated, rules[ts]})
+	if err == nil || !strings.Contains(err.Error(), "packageRules[1]") {
+		t.Errorf("got %v, want first non-hold at packageRules[1]", err)
+	}
+}
+
+func decodeHoldWithSelector(t *testing.T, valid renovatePackageRule, selector, value string) renovatePackageRule {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{
+		"matchManagers":   valid.MatchManagers,
+		"matchFileNames":  valid.MatchFileNames,
+		"matchDepNames":   valid.MatchDepNames,
+		"enabled":         valid.Enabled,
+		"allowedVersions": valid.AllowedVersions,
+		selector:          []string{value},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule renovatePackageRule
+	if err := json.Unmarshal(data, &rule); err != nil {
+		t.Fatal(err)
+	}
+	return rule
+}
+
+func runHoldSelectorCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
+	for _, tc := range []struct {
+		selector string
+		value    string
+	}{
+		{"matchPackageNames", "unrelated"},
+		{"matchUpdateTypes", "major"},
+		{"matchDepTypes", "dependencies"},
+		{"matchDatasources", "docker"},
+		{"matchFoo", "x"},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			rule := decodeHoldWithSelector(t, valid, tc.selector, tc.value)
+			if err := check([]renovatePackageRule{rule}); err == nil || !strings.Contains(err.Error(), tc.selector) {
+				t.Errorf("got %v, want error naming %s", err, tc.selector)
+			}
+		})
+	}
+}
+
+func runHoldNegativeCases(t *testing.T, check func([]renovatePackageRule) error, valid renovatePackageRule) {
+	t.Helper()
+	runHoldSelectorCases(t, check, valid)
+	t.Run("too_many_rules", func(t *testing.T) {
+		rules := slices.Repeat([]renovatePackageRule{valid}, maxRenovatePackageRules+1)
+		want := fmt.Sprintf("found %d Renovate package rules, maximum is %d", len(rules), maxRenovatePackageRules)
+		if err := check(rules); err == nil || err.Error() != want {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	})
+	t.Run("at_rule_limit", func(t *testing.T) {
+		rules := make([]renovatePackageRule, maxRenovatePackageRules)
+		rules[len(rules)-1] = valid
+		if err := check(rules); err != nil {
+			t.Fatal(err)
+		}
+	})
+	wrongManager, wrongFile, wrongDep := valid, valid, valid
+	wrongManager.MatchManagers = []string{"pip"}
+	wrongFile.MatchFileNames = []string{"other.json"}
+	wrongDep.MatchDepNames = []string{"other"}
+	cases := []struct {
+		name  string
+		rules []renovatePackageRule
+	}{
+		{"no_rule", nil},
+		{"wrong_manager", []renovatePackageRule{wrongManager}},
+		{"wrong_file", []renovatePackageRule{wrongFile}},
+		{"wrong_dep", []renovatePackageRule{wrongDep}},
+		{"duplicate_rule", []renovatePackageRule{valid, valid}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := check(tc.rules); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestRenovate_RenovateConfigNpmHoldNotBumped(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	if err := checkRenovateConfigNpmHoldNotBumped(cfg.PackageRules); err != nil {
+		t.Fatalf("renovate.json: %v", err)
+	}
+	runHoldOrderCases(t, checkRenovateConfigNpmHoldNotBumped, cfg.PackageRules)
+	t.Run("NegativeCases", func(t *testing.T) {
+		rule := renovatePackageRule{
+			MatchManagers:  []string{"renovate-config"},
+			MatchFileNames: []string{"renovate.json"},
+			MatchDepNames:  []string{"npm"},
+			Enabled:        new(false),
+		}
+		runHoldNegativeCases(t, checkRenovateConfigNpmHoldNotBumped, rule)
+		for _, enabled := range []*bool{new(true), nil} {
+			rule.Enabled = enabled
+			if err := checkRenovateConfigNpmHoldNotBumped([]renovatePackageRule{rule}); err == nil {
+				t.Error("accepted enabled or missing npm hold flag")
+			}
+		}
+	})
+}
+
+func TestRenovate_UITypescriptSkips70(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	if err := checkUITypescriptSkips70(cfg.PackageRules); err != nil {
+		t.Fatalf("renovate.json: %v", err)
+	}
+	runHoldOrderCases(t, checkUITypescriptSkips70, cfg.PackageRules)
+	t.Run("NegativeCases", func(t *testing.T) {
+		rule := renovatePackageRule{
+			MatchManagers:   []string{"npm"},
+			MatchFileNames:  []string{"ui/package.json"},
+			MatchDepNames:   []string{"typescript"},
+			AllowedVersions: `!/^7\.0\./`,
+		}
+		runHoldNegativeCases(t, checkUITypescriptSkips70, rule)
+		disabled := rule
+		disabled.Enabled = new(false)
+		if err := checkUITypescriptSkips70([]renovatePackageRule{disabled}); err == nil {
+			t.Error("accepted disabled TypeScript updates")
+		}
+		for _, versions := range []string{"<8", "<7", ""} {
+			rule.AllowedVersions = versions
+			if err := checkUITypescriptSkips70([]renovatePackageRule{rule}); err == nil {
+				t.Errorf("accepted allowedVersions %q", versions)
+			}
+		}
+	})
+}
+
+func TestRenovate_UnreviewedDisablingRule(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	for _, tc := range []struct {
+		name string
+		rule renovatePackageRule
+	}{
+		{"typescript_off", renovatePackageRule{MatchFileNames: []string{"ui/package.json"}, MatchDepNames: []string{"typescript"}, Enabled: new(false)}},
+		{"pattern_off", renovatePackageRule{MatchPackageNames: []string{"*"}, Enabled: new(false)}},
+		{"praetor_plus_other", renovatePackageRule{MatchPackageNames: []string{"cordanaLLM/praetor", "typescript"}, Enabled: new(false)}},
+		{"praetor_regex", renovatePackageRule{MatchPackageNames: []string{"/praetor|^typescript$/"}, Enabled: new(false)}},
+		{"praetor_glob", renovatePackageRule{MatchPackageNames: []string{"cordanaLLM/praetor*"}, Enabled: new(false)}},
+		{"too_many_names", renovatePackageRule{MatchPackageNames: slices.Repeat([]string{"cordanaLLM/praetor"}, maxHoldRuleKeys+1), Enabled: new(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkUITypescriptSkips70(slices.Insert(slices.Clone(rules), 0, tc.rule))
+			if err == nil || !strings.Contains(err.Error(), "not a reviewed disabling rule") {
+				t.Errorf("got %v, want an unreviewed disabling rule error", err)
+			}
+		})
+	}
+}
+
+func TestRenovate_HoldRuleKeyCap(t *testing.T) {
+	rules := loadRenovateConfig(t, "renovate.json").PackageRules
+	idx, err := findTypescriptHold(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := slices.Clone(rules)
+	raw := make(map[string]json.RawMessage, maxHoldRuleKeys+1)
+	for i := range maxHoldRuleKeys + 1 {
+		raw[fmt.Sprintf("description%d", i)] = json.RawMessage(`""`)
+	}
+	broken[idx].raw = raw
+	if _, err := findTypescriptHold(broken); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("got %v, want a key-cap error", err)
+	}
 }

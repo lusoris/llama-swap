@@ -806,6 +806,17 @@ routing:
           # Vars are not required when using real model IDs.
           full: "llama-70B"
 
+  # placement: choose the accelerator for every model start
+  # - optional, default: false
+  # - the router picks the device with the most measured free memory that fits
+  #   the model, then starts the model with that vendor's visibility variable
+  #   (CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES, ZE_AFFINITY_MASK)
+  # - needs performance monitoring: performance.disabled must be false
+  # - a start fails, rather than falling back, when memory cannot be read, no
+  #   device fits, or the device's vendor is unknown
+  # - see guides/routing/gpu-placement in the knowledge base
+  placement: false
+
   # scheduler: how queued requests are ordered.
   # The default and only valid scheduler is "fifo"
   scheduler:

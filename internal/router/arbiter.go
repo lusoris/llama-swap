@@ -22,6 +22,9 @@ var (
 	ErrProbe = errors.New("arbiter: accelerator memory unreadable")
 	// ErrNoFit means no measured device has room for the model's footprint.
 	ErrNoFit = errors.New("arbiter: no device fits")
+	// ErrReserved is the passing case of ErrNoFit: a device has the memory, but
+	// another start holds it until that load fails or a newer reading shows it.
+	ErrReserved = fmt.Errorf("%w: memory held for another start", ErrNoFit)
 	// ErrUnknownModel means no local process serves the model.
 	ErrUnknownModel = errors.New("arbiter: unknown model")
 )
@@ -90,17 +93,23 @@ type Verdict struct {
 type Arbiter struct {
 	probe MemoryProbe
 
-	mu         sync.Mutex
-	footprints map[string]int    // model -> largest measured footprint, MB
-	fences     map[string]string // unmeasured model -> device held for it
-	queue      []string          // models warming, in arrival order
+	mu           sync.Mutex
+	footprints   map[string]int // model -> largest measured footprint, MB
+	reservations map[string]reservation
+	queue        []string // models warming, in arrival order
+}
+
+type reservation struct {
+	device  string
+	needMB  int
+	readyAt time.Time // zero while the start is in flight
 }
 
 func NewArbiter(probe MemoryProbe) *Arbiter {
 	return &Arbiter{
-		probe:      probe,
-		footprints: map[string]int{},
-		fences:     map[string]string{},
+		probe:        probe,
+		footprints:   map[string]int{},
+		reservations: map[string]reservation{},
 	}
 }
 
@@ -125,58 +134,85 @@ func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) {
 	if err != nil {
 		return Placement{}, err
 	}
+	return a.PlaceWithDevices(devs, model)
+}
 
+// PlaceWithDevices uses the exact reading selected by the caller. A settled
+// reservation counts only for readings sampled before its load was ready.
+// One key per model is safe: the run loop joins a cancelled attempt before
+// accepting another attempt for that model.
+func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.reservations, model)
 	need := a.footprints[model]
-	var best *Device
-	for i := range devs {
-		d := &devs[i]
-		if a.fencedFor(d.ID, model) || d.FreeMB < need || d.FreeMB <= 0 {
-			continue
-		}
-		if best == nil || d.FreeMB > best.FreeMB || (d.FreeMB == best.FreeMB && d.ID < best.ID) {
-			best = d
-		}
-	}
+	best, held := a.pick(devs, model, need)
 	if best == nil {
-		return Placement{}, fmt.Errorf("%w: %s needs %d MB", ErrNoFit, model, need)
+		cause := ErrNoFit
+		if held {
+			cause = ErrReserved
+		}
+		return Placement{}, fmt.Errorf("%w: %s needs %d MB", cause, model, need)
 	}
-	if need == 0 {
-		a.fences[model] = best.ID
-	}
+	a.reservations[model] = reservation{device: best.ID, needMB: need}
 	return Placement{Model: model, Device: best.ID, NeedMB: need}, nil
 }
 
-// fencedFor reports whether dev is held for an unmeasured model other than
-// model. Callers hold a.mu.
-func (a *Arbiter) fencedFor(dev, model string) bool {
-	for m, d := range a.fences {
-		if d == dev && m != model {
-			return true
+// pick returns the device with the most effective free memory that fits need,
+// or nil. held reports that a device would fit without the reservations of
+// other models. Callers hold a.mu.
+func (a *Arbiter) pick(devs []Device, model string, need int) (best *Device, held bool) {
+	fits := func(free int) bool { return free > 0 && free >= need }
+	bestFree := 0
+	for i := range devs {
+		d := &devs[i]
+		free, fenced := a.effectiveFree(d, model)
+		if fenced || !fits(free) {
+			held = held || fits(d.FreeMB)
+			continue
+		}
+		if best == nil || free > bestFree || (free == bestFree && d.ID < best.ID) {
+			best = d
+			bestFree = free
 		}
 	}
-	return false
+	return best, held
 }
 
-// Loaded records that model reached ready on device using usedDeltaMB of its
-// memory. The footprint keeps the largest delta seen, and the model's fence
-// is released.
-func (a *Arbiter) Loaded(model, device string, usedDeltaMB int) {
+func (a *Arbiter) effectiveFree(d *Device, model string) (int, bool) {
+	free := d.FreeMB
+	for m, r := range a.reservations {
+		if m != model && r.device == d.ID && (r.readyAt.IsZero() || !d.Sampled.After(r.readyAt)) {
+			if r.needMB == 0 {
+				return 0, true
+			}
+			free -= r.needMB
+		}
+	}
+	return free, false
+}
+
+// Loaded records that model reached ready on device at readyAt, using
+// usedDeltaMB of its memory (0 when unmeasured). The footprint keeps the
+// largest delta seen. Each reading decides whether the reservation still
+// counts: another start may hold an older reading without this model's memory.
+func (a *Arbiter) Loaded(model, device string, usedDeltaMB int, readyAt time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.fences, model)
-	if usedDeltaMB > a.footprints[model] {
-		a.footprints[model] = usedDeltaMB
+	a.footprints[model] = max(a.footprints[model], usedDeltaMB)
+	if r, ok := a.reservations[model]; ok && r.device == device {
+		r.readyAt = readyAt
+		r.needMB = max(r.needMB, usedDeltaMB)
+		a.reservations[model] = r
 	}
 }
 
-// Release drops the fence held for model without recording a footprint. It is
-// for a load that failed or whose memory could not be measured.
+// Release drops the reservation held for a failed load without recording a
+// footprint. An unmeasured successful load keeps its reservation instead.
 func (a *Arbiter) Release(model string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.fences, model)
+	delete(a.reservations, model)
 }
 
 // Admit decides one request for model. A probe error closes admission before

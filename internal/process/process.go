@@ -21,12 +21,15 @@ const (
 )
 
 // Status is a snapshot of a process's state together with when it became
-// ready. All fields are read at once, so they never disagree.
+// ready or last stopped. All fields are read at once, so they never disagree.
 type Status struct {
 	State ProcessState
 	// ReadySince is when the process last entered StateReady. It is the zero
 	// time unless State is StateReady.
 	ReadySince time.Time
+	// StoppedAt is when the process last entered StateStopped from another
+	// state. It survives later starts and is zero if it never stopped.
+	StoppedAt time.Time
 	// Loading is the latest loading progress the upstream reported through
 	// its health check. Only set while State is StateStarting.
 	Loading *LoadingProgress
@@ -63,6 +66,11 @@ type Process interface {
 	//	shutdown -> returns an error
 	EnsureReady(ctx context.Context, timeout time.Duration) error
 
+	// EnsureReadyWithEnv passes extra KEY=VALUE entries to this start request.
+	// They win over configured env on repeated keys. An already ready process
+	// returns without applying env; later requests never inherit it.
+	EnsureReadyWithEnv(ctx context.Context, timeout time.Duration, env []string) error
+
 	// Stop blocks until the process has terminated. It returns nil when
 	// the process terminated as expected (exit 0)
 	Stop(timeout time.Duration) error
@@ -73,7 +81,7 @@ type Process interface {
 	State() ProcessState
 
 	// Status returns the current state and, while ready, when the process
-	// became ready, read together as one snapshot.
+	// became ready or last stopped, read together as one snapshot.
 	Status() Status
 
 	// ServeHTTP forwards requests to the underlying process

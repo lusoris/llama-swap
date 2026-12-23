@@ -1,12 +1,14 @@
 # Accelerator arbiter
 
-Status: core implemented (`arbiter.go`, `internal/server/arbiter.go`):
-placement, footprint and fence bookkeeping, admission, and the HTTP surface.
-`VisibilityEnv` (`placement.go`) builds the per-vendor visibility variable
-for a placed device. Not yet wired: `doSwap` does not ask `Place` for a
-device, and process starts set no visibility variable; that is the next
-change. Until then, which device a model actually lands on still follows its
-`cmd`.
+Status: placement and admission are wired (`arbiter.go`, `placement.go`,
+`base.go`, `internal/server/arbiter.go`). `doSwap` waits for a fresh pool
+reading, places the model, and gives that start the vendor visibility variable.
+The arbiter reserves known footprints while starts are in flight; an
+unmeasured model holds its whole device. Each placement reading counts a
+reservation until that device was sampled after the load became ready. The
+entry remains for older concurrent readings and leaves on release or the
+same model's next placement. A cancelled accepted start keeps its reservation
+until `Stop` completes and the process reports stopped.
 
 The arbiter decides on which accelerator a model loads and when a request
 for it is admitted. It treats every accelerator on the host as one pool and
@@ -18,9 +20,9 @@ are (see `design.md`).
 ## Rules it holds
 
 - One dynamic pool. Any model may load on any device that fits it. Adding,
-  removing or swapping a device needs no configuration change: devices come
-  from `internal/hw` (inventory, vendor) and `internal/perf` (measured used
-  and total memory per device).
+  removing or swapping a device needs no configuration change: the latest
+  `internal/perf` snapshot supplies each device's identity, vendor, and
+  measured used and total memory.
 - Placement comes from measured free memory only. No per-device model maps,
   no pins, no `capacity: 1`, no keep-warm, no infinite TTL. Existing upstream
   features with those shapes (`profiles.pins`, selector `pin`/`warm`) are left
@@ -39,15 +41,24 @@ are (see `design.md`).
 
 A model's memory need is learned, not declared:
 
-- After a load reaches `ready`, the arbiter records the measured used-memory
-  delta on the device it chose. The footprint is keyed by model only, not by
-  device, and keeps the largest delta seen.
+- At `ready`, the arbiter settles the reservation and reports the swap complete,
+  so the waiting request can be served. The swap goroutine then records the
+  measured used-memory delta on the device it chose. The footprint is keyed by model only, not by
+  device, and keeps the largest delta seen. A stop during the measurement
+  invalidates that delta, including a stop of the target's previous copy. So
+  does another process that became ready after the baseline, or is starting
+  when the reading is taken: an aborted start frees its memory before it
+  reports stopped.
+  The earlier recorded footprint remains. Cancellation during measurement
+  records nothing and logs nothing. All router processes are checked:
+  the arbiter forgets the old device when a model moves, so filtering by the
+  placed device could miss a concurrent free. A later load can measure again.
 - A model with no recorded footprint is placed on the device with the most
-  measured free memory, and nothing else is co-placed on that device until
-  the footprint is recorded (one-shot fence released by the first `ready`).
-- Anti-thrash: a model stays resident at least `max(floor, 3 x measured load
-  time)`, capped, before it is an eviction candidate (ported from qdo
-  `compute_min_residency`).
+  measured free memory. Nothing else is co-placed there until a reading
+  sampled after ready accounts for its memory. Known footprints are
+  subtracted from each older reading's effective free memory.
+- The arbiter records a footprint and reservation; eviction remains with the
+  existing scheduler and matrix solver.
 
 ## Failure classes (folded from the issue 945 failover design)
 
@@ -67,9 +78,9 @@ design for upstream issue 945; it is not part of placement.
 
 ## In-process API
 
-The package is `internal/`, so other repositories cannot import it. Consumers
-(Aegis-OS lictor, praetor, epitrop, qdo) reach it over HTTP; the Go types
-below are the in-process API and the shape of the JSON.
+The package is `internal/`, so other repositories cannot import it. External
+consumers can use the HTTP endpoints; the Go types below define the in-process
+API and the shape of the JSON.
 
 ```go
 type MemoryProbe interface {
@@ -82,8 +93,10 @@ type ModelLoader interface {
 
 func NewArbiter(probe MemoryProbe) *Arbiter
 func (a *Arbiter) Pool(ctx context.Context) ([]Device, error)        // empty or error: ErrProbe
-func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) // ErrProbe, ErrNoFit
-func (a *Arbiter) Loaded(model, device string, usedDeltaMB int)
+func (a *Arbiter) Place(ctx context.Context, model string) (Placement, error) // ErrProbe, ErrNoFit, ErrReserved
+func (a *Arbiter) PlaceWithDevices(devs []Device, model string) (Placement, error)
+func (a *Arbiter) Loaded(model, device string, usedDeltaMB int, readyAt time.Time)
+func (a *Arbiter) Release(model string)
 func (a *Arbiter) Admit(ctx context.Context, model string, l ModelLoader) (Verdict, error)
 ```
 
@@ -99,12 +112,21 @@ Every response carries `"api": "arbiter/v1"`.
   nothing is measured.
 - `POST /api/arbiter/admit {"model": "..."}` returns 200 `admitted`, 202
   `queued` with `position`, 503 `closed` with the reason, 404 for an unknown
-  model.
+  model, or 400 for an invalid body.
 
-## Wiring (next change)
+## Wiring
 
+- `ErrReserved` is an `ErrNoFit` that passes: a device has the memory, but
+  another start holds it. The swap then waits for later readings, at most the
+  health check timeout. A model that fits on no device fails at once.
 - `doSwap` asks `Place` for the device and passes `VisibilityEnv` of it to
   the process start for that one start. The model's `cmd` stays device-free.
+- The run loop keeps one cancellable swap handle per model, including its
+  post-ready measurement. Unload cancels and joins that goroutine before
+  stopping the model. A later swap cancels and joins the old measurement
+  before starting. Cancellation after placement retains the reservation
+  until the process has stopped; a failed start without cancellation releases
+  it.
 - `VisibilityEnv` names one device for certain or fails closed with
   `ErrUnknownVendor`:
   - NVIDIA: `CUDA_VISIBLE_DEVICES=<nvidia-smi UUID>`.
@@ -115,8 +137,9 @@ Every response carries `"api": "arbiter/v1"`.
     display-class PCI device on the host is in the reading. A GPU the reading
     lacks (an i915 iGPU, say) would shift the Level Zero ordinals, so then
     no Intel device gets an ordinal.
-- Until the collectors report a vendor, every device has an empty vendor and
-  placement refuses to start anything.
+- `nvidia-smi` reports NVIDIA, `rocm-smi` reports AMD, and the xe sysfs
+  collector reports Intel. LACT, D3DKMT, and the Apple collectors leave
+  vendor empty; placement on those readings fails closed.
 - With a matrix configured, the solver still limits which evictions are
   allowed; the arbiter picks among them by measured memory.
 

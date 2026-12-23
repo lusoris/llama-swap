@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 // parseFlags reads the flags; ok is false after the usage text was printed.
@@ -74,7 +74,7 @@ func main() {
 	}
 
 	m := newModel(models)
-	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	prog := tea.NewProgram(m)
 
 	var wg sync.WaitGroup
 	start := time.Now()

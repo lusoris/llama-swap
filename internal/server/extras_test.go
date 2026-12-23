@@ -6,10 +6,14 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
@@ -279,6 +283,93 @@ func TestServer_HandleAPIUnloadModel(t *testing.T) {
 	})
 }
 
+func TestServer_HandleAPIUnloadModelTimeout(t *testing.T) {
+	newServer := func() (*Server, *stubRouter) {
+		local := newStubRouter([]string{"m1"}, "")
+		s := newTestServer(local, newStubRouter(nil, ""))
+		s.cfg = config.Config{Models: map[string]config.ModelConfig{"m1": {UnloadTimeout: 600}}}
+		return s, local
+	}
+
+	checkAcceptedUnloadTimeouts(t, newServer)
+	checkRejectedUnloadTimeouts(t, newServer)
+
+	t.Run("unknown model 404 before timeout check", func(t *testing.T) {
+		s, local := newServer()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/nope?timeout=60", nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", w.Code)
+		}
+		if got := local.unloadCalls.Load(); got != 0 {
+			t.Errorf("unloadCalls = %d, want 0", got)
+		}
+	})
+}
+
+func checkAcceptedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubRouter)) {
+	accepted := []struct {
+		name  string
+		query string
+		want  time.Duration
+	}{
+		{"no parameter", "", 0},
+		{"within bound", "?timeout=60", 60 * time.Second},
+		{"equal to bound", "?timeout=600", 600 * time.Second},
+		{"minimum", "?timeout=1", time.Second},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			s, local := newServer()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if got := local.unloadCalls.Load(); got != 1 {
+				t.Fatalf("unloadCalls = %d, want 1", got)
+			}
+			if len(local.unloadModels) != 1 || local.unloadModels[0] != "m1" {
+				t.Errorf("unloadModels = %v, want [m1]", local.unloadModels)
+			}
+			if local.unloadTimeout != tc.want {
+				t.Errorf("unloadTimeout = %v, want %v", local.unloadTimeout, tc.want)
+			}
+		})
+	}
+}
+
+func checkRejectedUnloadTimeouts(t *testing.T, newServer func() (*Server, *stubRouter)) {
+	rejected := []struct {
+		name, query, wantBody string
+	}{
+		{"above bound", "?timeout=601", "1 to 600"},
+		{"zero", "?timeout=0", "1 to 600"},
+		{"negative", "?timeout=-5", "1 to 600"},
+		{"non-integer", "?timeout=abc", "1 to 600"},
+		{"empty value", "?timeout=", "1 to 600"},
+		{"duplicated", "?timeout=60&timeout=70", "1 to 600"},
+		{"malformed timeout %ZZ", "?timeout=%ZZ", "invalid query"},
+		{"malformed pair %ZZ", "?timeout=5&%ZZ", "invalid query"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			s, local := newServer()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/models/unload/m1"+tc.query, nil))
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", w.Code)
+			}
+			if !strings.Contains(w.Body.String(), tc.wantBody) {
+				t.Errorf("body = %q, want it to contain %q", w.Body.String(), tc.wantBody)
+			}
+			if got := local.unloadCalls.Load(); got != 0 {
+				t.Errorf("unloadCalls = %d, want 0", got)
+			}
+		})
+	}
+}
+
 func TestServer_HandleAPICapture(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	s.metrics = newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 100, 5)
@@ -310,4 +401,22 @@ func TestServer_HandleAPICapture(t *testing.T) {
 			t.Errorf("status = %d, want 400", w.Code)
 		}
 	})
+}
+
+func TestServer_ParseUnloadTimeoutOverflowBound(t *testing.T) {
+	t.Run("largest valid duration", func(t *testing.T) {
+		if strconv.IntSize == 32 {
+			t.Skip("the largest whole-second duration exceeds the 32-bit int range of strconv.Atoi")
+		}
+		limit := strconv.FormatInt(maxUnloadTimeoutSeconds, 10)
+		got, err := parseUnloadTimeout([]string{limit}, math.MaxInt)
+		want := time.Duration(maxUnloadTimeoutSeconds) * time.Second
+		if err != nil || got != want {
+			t.Fatalf("parseUnloadTimeout(%s) = %v, %v; want %v", limit, got, err, want)
+		}
+	})
+	over := strconv.FormatInt(maxUnloadTimeoutSeconds+1, 10)
+	if _, err := parseUnloadTimeout([]string{over}, math.MaxInt); err == nil {
+		t.Fatalf("parseUnloadTimeout(%s) accepted a value that overflows time.Duration", over)
+	}
 }
