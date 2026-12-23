@@ -176,7 +176,8 @@ func TestServer_LogStreams_DoNotRepeatHistory(t *testing.T) {
 			if !w.waitFor(lines[len(lines)-1]) {
 				t.Fatal("history missing")
 			}
-			// /logs/stream may subscribe only after sending the history.
+			// /logs/stream once subscribed only after sending the history; give
+			// such a handler time to do so, or it would miss the repeated lines.
 			time.Sleep(100 * time.Millisecond)
 			resume()
 			s.logs.UpstreamLogs.Write([]byte("AFTER"))

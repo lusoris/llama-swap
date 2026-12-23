@@ -16,7 +16,8 @@ const DataEventID = 0x04
 type DataEvent struct {
 	Data []byte
 
-	// end is the monitor's written byte count right after Data.
+	// end is the monitor's written byte count right after Data, or for a drop
+	// notice right after the last dropped write.
 	end uint64
 }
 
