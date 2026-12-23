@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { Component, ComponentType, SvelteComponent } from "svelte";
-  import Router from "svelte-spa-router";
+  import type { Component } from "svelte";
+  import Router, { type RouteDetailLoaded } from "svelte-spa-router";
   import { wrap } from "svelte-spa-router/wrap";
   import AppSidebar from "./components/AppSidebar.svelte";
-  import RouteLoadingImpl from "./components/RouteLoading.svelte";
+  import RouteLoading from "./components/RouteLoading.svelte";
   import AlwaysMountedStub from "./routes/AlwaysMountedStub.svelte";
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
@@ -23,11 +23,6 @@
   import { currentRoute } from "./stores/route";
   import { selectedPlaygroundTab, playgroundTabs } from "./stores/playground";
   import { sidebarOpen, sidebarWidth } from "./stores/sidebar";
-
-  // svelte-spa-router's types predate Svelte 5 (loadingComponent wants the
-  // old class-component ComponentType); the cast is safe since Router.svelte
-  // just instantiates whatever component object it's given.
-  const RouteLoading = RouteLoadingImpl as unknown as ComponentType<SvelteComponent>;
 
   // Routes are lazy-loaded so their (and their dependencies') code isn't part
   // of the initial bundle; each becomes its own chunk fetched on first visit.
@@ -97,12 +92,10 @@
     }
   }
 
-  function handleRouteLoaded(event: { detail: { route: string | RegExp; location?: string } }) {
-    const route = event.detail.route;
-    // Prefer the actual URL path so parameterised routes (e.g. /models/:id)
-    // are reflected accurately in currentRoute for sidebar highlighting.
-    const loc = event.detail.location;
-    currentRoute.set(loc ?? (typeof route === "string" ? route : "/"));
+  function handleRouteLoaded(detail: RouteDetailLoaded) {
+    // The actual URL path, not the route pattern, so parameterised routes
+    // (e.g. /models/:id) are reflected accurately for sidebar highlighting.
+    currentRoute.set(detail.location);
   }
 
   $effect(() => {
@@ -231,7 +224,7 @@
           {/if}
         </div>
         <div class="h-full" class:hidden={$currentRoute === "/playground" || $currentRoute === "/help"}>
-          <Router {routes} on:routeLoaded={handleRouteLoaded} />
+          <Router {routes} onRouteLoaded={handleRouteLoaded} />
         </div>
       </main>
     </Sidebar.Inset>
