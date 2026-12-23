@@ -83,18 +83,11 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	// prevent nginx from buffering streamed logs
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	_, skipHistory := r.URL.Query()["no-history"]
-	if !skipHistory {
-		if history := logger.GetHistory(); len(history) != 0 {
-			w.Write(history)
-			flusher.Flush()
-		}
-	}
-
-	sendChan := make(chan []byte, 10)
+	// Lines logged while the history is being written wait here.
+	sendChan := make(chan []byte, 1024)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	cancelSub := logger.OnLogData(func(data []byte) {
+	history, cancelSub := logger.Follow(func(data []byte) {
 		select {
 		case sendChan <- data:
 		case <-ctx.Done():
@@ -102,6 +95,12 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	defer cancelSub()
+
+	_, skipHistory := r.URL.Query()["no-history"]
+	if !skipHistory && len(history) != 0 {
+		w.Write(history)
+		flusher.Flush()
+	}
 
 	for ctx.Err() == nil {
 		select {

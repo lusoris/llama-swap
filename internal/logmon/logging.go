@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/event"
@@ -16,6 +15,9 @@ const DataEventID = 0x04
 
 type DataEvent struct {
 	Data []byte
+
+	// end is the monitor's written byte count right after Data.
+	end uint64
 }
 
 func (e DataEvent) Type() uint32 {
@@ -104,15 +106,17 @@ type Monitor struct {
 	eventbus *event.Dispatcher
 	mu       sync.RWMutex
 	buffer   *circularBuffer
-	bufferMu sync.RWMutex
+	written  uint64       // bytes ever written, not reset by Clear
+	bufferMu sync.RWMutex // also keeps broadcastCh in history order
 
 	stdout io.Writer
 
 	// broadcastCh hands log data to a dedicated goroutine that owns the
 	// (backpressuring) event bus. Write performs a non-blocking send so that
 	// slow subscribers can never stall the upstream process's stdout drain.
-	broadcastCh chan []byte
-	dropped     atomic.Uint64
+	broadcastCh chan DataEvent
+	dropped     uint64 // bytes not yet reported, guarded by bufferMu
+	droppedEnd  uint64 // DataEvent.end of the last dropped write, guarded by bufferMu
 
 	level      Level
 	prefix     string
@@ -128,7 +132,7 @@ func NewWriter(stdout io.Writer) *Monitor {
 		eventbus:    event.NewDispatcherConfig(1000),
 		buffer:      nil,
 		stdout:      stdout,
-		broadcastCh: make(chan []byte, 1024),
+		broadcastCh: make(chan DataEvent, 1024),
 		level:       LevelInfo,
 		prefix:      "",
 		timeFormat:  "",
@@ -147,17 +151,19 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 		return n, err
 	}
 
+	bufferCopy := make([]byte, len(p))
+	copy(bufferCopy, p)
+
 	w.bufferMu.Lock()
+	defer w.bufferMu.Unlock()
 	if w.buffer == nil {
 		w.buffer = newCircularBuffer(BufferSize)
 	}
 	w.buffer.Write(p)
-	w.bufferMu.Unlock()
+	w.written += uint64(len(p))
 
-	bufferCopy := make([]byte, len(p))
-	copy(bufferCopy, p)
 	select {
-	case w.broadcastCh <- bufferCopy:
+	case w.broadcastCh <- DataEvent{Data: bufferCopy, end: w.written}:
 	default:
 		// Subscribers (e.g. the web UI log stream) can't keep up. Drop the
 		// live broadcast rather than block: for the upstream monitor Write
@@ -165,7 +171,8 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 		// llama.cpp itself (issue #875). GetHistory() still has the data for
 		// reconnecting clients, and the dropped bytes are reported in-stream
 		// below.
-		w.dropped.Add(uint64(len(p)))
+		w.dropped += uint64(len(p))
+		w.droppedEnd = w.written
 	}
 	return n, nil
 }
@@ -193,17 +200,49 @@ func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
 	})
 }
 
+// Follow returns the history and subscribes callback to the data written
+// after it, in one step: a write is either in the returned history or passed
+// to callback, never both and never neither. callback can run before Follow
+// returns. As with OnLogData, data dropped for slow subscribers is replaced by
+// a notice; its byte count can include dropped data that the history holds.
+func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel context.CancelFunc) {
+	// Holding the lock keeps Write out between the two steps.
+	w.bufferMu.RLock()
+	defer w.bufferMu.RUnlock()
+	if w.buffer != nil {
+		history = w.buffer.GetHistory()
+	}
+	start := w.written
+	cancel = event.Subscribe(w.eventbus, func(e DataEvent) {
+		// Written before Follow, published after it.
+		if e.end > start {
+			callback(e.Data)
+		}
+	})
+	return history, cancel
+}
+
+// takeDropped returns the dropped bytes not reported yet and the position of the
+// last one, and resets the count.
+func (w *Monitor) takeDropped() (count, end uint64) {
+	w.bufferMu.Lock()
+	defer w.bufferMu.Unlock()
+	count = w.dropped
+	w.dropped = 0
+	return count, w.droppedEnd
+}
+
 // broadcastLoop is the only place that publishes to the (backpressuring)
 // event bus. If subscribers are slow it blocks here, never on Write. Before
 // delivering a message it flushes any pending dropped-byte count as an
 // in-stream marker so the UI shows where the gap is.
 func (w *Monitor) broadcastLoop() {
 	for msg := range w.broadcastCh {
-		if dropped := w.dropped.Swap(0); dropped > 0 {
+		if dropped, end := w.takeDropped(); dropped > 0 {
 			notice := fmt.Appendf(nil, "\n— %d bytes dropped —\n", dropped)
-			event.Publish(w.eventbus, DataEvent{Data: notice})
+			event.Publish(w.eventbus, DataEvent{Data: notice, end: end})
 		}
-		event.Publish(w.eventbus, DataEvent{Data: msg})
+		event.Publish(w.eventbus, msg)
 	}
 }
 
