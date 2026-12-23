@@ -776,14 +776,14 @@ func (s *Server) handleAPILogEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // followLog sends log's history, unless skipHistory is set, and then every
-// later write until the returned function is called.
+// later write that is not dropped until the returned function is called.
 func followLog(log *logmon.Monitor, skipHistory bool, send func(data []byte)) context.CancelFunc {
 	// Live data can arrive before Follow returns; hold it back until the
 	// history is sent.
 	historySent := make(chan struct{})
 	defer close(historySent)
 
-	history, cancel := log.Follow(func(data []byte) {
+	history, cancel := log.Follow(func(data []byte, _ uint64) {
 		<-historySent
 		send(data)
 	})

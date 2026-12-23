@@ -248,19 +248,36 @@ func TestServer_LogQueue_ReportsDroppedData(t *testing.T) {
 		}
 	}
 
-	queue.add([]byte("a"))
-	queue.add([]byte("bb"))
-	queue.add([]byte("ccc"))
+	queue.add([]byte("a"), 0)
+	queue.add([]byte("bb"), 0)
+	queue.add([]byte("ccc"), 0)
 	if got := queue.takeTrailingLoss(); got != nil {
 		t.Errorf("notice %q came before older queued data", got)
 	}
 	next("a")
-	queue.add([]byte("d"))
+	queue.add([]byte("d"), 0)
 	next("\n— 5 bytes dropped —\nd")
-	queue.add([]byte("e"))
+	queue.add([]byte("e"), 0)
 	next("e")
 	if got := queue.takeTrailingLoss(); got != nil {
 		t.Errorf("notice %q without a loss", got)
+	}
+}
+
+// A notice from the monitor counts for the bytes it stands for, not for its own
+// length, when the client falls behind as well.
+func TestServer_LogQueue_AddsUpNotices(t *testing.T) {
+	queue := newLogQueue(1)
+	queue.add([]byte("a"), 0)
+	queue.add([]byte("bb"), 0)
+	queue.add(logmon.DropNotice(100), 100)
+	<-queue.ch
+	if got, want := string(queue.takeTrailingLoss()), "\n— 102 bytes dropped —\n"; got != want {
+		t.Errorf("notice = %q, want %q", got, want)
+	}
+	queue.add(logmon.DropNotice(7), 7)
+	if got, want := string(<-queue.ch), "\n— 7 bytes dropped —\n"; got != want {
+		t.Errorf("queued notice = %q, want %q", got, want)
 	}
 }
 
@@ -268,8 +285,8 @@ func TestServer_LogQueue_ReportsDroppedData(t *testing.T) {
 func TestServer_LogStream_ReportsTrailingLoss(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	queue := newLogQueue(1)
-	queue.add([]byte("a"))
-	queue.add([]byte("bb"))
+	queue.add([]byte("a"), 0)
+	queue.add([]byte("bb"), 0)
 
 	w := &connectWriter{}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -294,7 +311,7 @@ func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestServer_LogStream_StopsWhenWriteFails(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	queue := newLogQueue(1)
-	queue.add([]byte("a"))
+	queue.add([]byte("a"), 0)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

@@ -279,7 +279,7 @@ func TestLogMonitor_FollowSplitsWritesExactlyOnce(t *testing.T) {
 			})
 		}
 		f := &follower{}
-		history, cancel := lm.Follow(func(data []byte) {
+		history, cancel := lm.Follow(func(data []byte, _ uint64) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.live = append(f.live, data...)
@@ -353,7 +353,7 @@ func TestLogMonitor_FollowSkipsNoticeForHistory(t *testing.T) {
 	release := stallAndFlood(t, lm)
 
 	live := make(chan string, 16)
-	history, cancel := lm.Follow(func(data []byte) { live <- string(data) })
+	history, cancel := lm.Follow(func(data []byte, _ uint64) { live <- string(data) })
 	defer cancel()
 	if len(history) != 4001 {
 		t.Errorf("history has %d bytes, want 4001", len(history))
@@ -400,7 +400,7 @@ func followText(t *testing.T, lm *Monitor) (text func() string) {
 	t.Helper()
 	var mu sync.Mutex
 	var live []byte
-	_, cancel := lm.Follow(func(data []byte) {
+	_, cancel := lm.Follow(func(data []byte, _ uint64) {
 		mu.Lock()
 		defer mu.Unlock()
 		live = append(live, data...)
@@ -453,6 +453,21 @@ func TestLogMonitor_FollowReportsLaterDrops(t *testing.T) {
 	checkGaps(t, text, "", total)
 }
 
+// A gap that began before Follow is partly in the history, so the notice must
+// count only the rest.
+func TestLogMonitor_FollowCountsOnlyLaterDrops(t *testing.T) {
+	lm := NewWriter(io.Discard)
+	release := stallAndFlood(t, lm)
+	before := writeUntilDropped(t, lm)
+	text := followText(t, lm)
+	for range 10 {
+		mustWrite(t, lm, "x")
+	}
+	total := writeUntilDropped(t, lm)
+	release()
+	checkGaps(t, text, "", total-before)
+}
+
 // A write queued behind dropped data comes right after the notice for it, not
 // after older data that was still queued.
 func TestLogMonitor_DropNoticeMarksTheGap(t *testing.T) {
@@ -475,14 +490,14 @@ func TestLogMonitor_FollowAcrossClear(t *testing.T) {
 	mustWrite(t, lm, "OLD")
 
 	live := make(chan string, 4)
-	history, cancel := lm.Follow(func(data []byte) { live <- string(data) })
+	history, cancel := lm.Follow(func(data []byte, _ uint64) { live <- string(data) })
 	defer cancel()
 	if string(history) != "OLD" {
 		t.Errorf("history = %q, want OLD", history)
 	}
 
 	lm.Clear()
-	later, cancelLater := lm.Follow(func([]byte) {})
+	later, cancelLater := lm.Follow(func([]byte, uint64) {})
 	defer cancelLater()
 	if len(later) != 0 {
 		t.Errorf("history after Clear = %q, want none", later)

@@ -103,7 +103,7 @@ const (
 type positionedData struct {
 	DataEvent
 	end  uint64 // Monitor.written after Data, or after the lost bytes for a notice
-	lost uint64 // bytes dropped right before Data
+	lost uint64 // bytes dropped right before Data; in a notice, the bytes it stands for
 }
 
 type Monitor struct {
@@ -206,9 +206,9 @@ func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
 // Follow returns the history and subscribes callback to the data written
 // after it, in one step, so no write reaches the caller twice or falls between
 // the two. callback can run before Follow returns. As with OnLogData, data
-// dropped for slow subscribers is replaced by a notice; its byte count can
-// include dropped data that the history holds.
-func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel context.CancelFunc) {
+// dropped for slow subscribers is replaced by a notice. lost is zero for log
+// data; for a notice it is the number of bytes dropped after the history.
+func (w *Monitor) Follow(callback func(data []byte, lost uint64)) (history []byte, cancel context.CancelFunc) {
 	// Holding the lock keeps Write out between the two steps.
 	w.bufferMu.RLock()
 	defer w.bufferMu.RUnlock()
@@ -217,10 +217,14 @@ func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel con
 	}
 	start := w.written
 	cancel = event.Subscribe(w.eventbus, func(e positionedData) {
-		// Written before Follow, published after it.
-		if e.end > start {
-			callback(e.Data)
+		if e.end <= start {
+			return // written before Follow, published after it
 		}
+		// The history holds the first part of a gap that began before Follow.
+		if missed := e.end - start; e.lost > missed {
+			e.Data, e.lost = DropNotice(missed), missed
+		}
+		callback(e.Data, e.lost)
 	})
 	return history, cancel
 }
@@ -245,7 +249,7 @@ func (w *Monitor) takeTrailingDrops() (count, end uint64) {
 
 func (w *Monitor) publishNotice(lost, end uint64) {
 	if lost > 0 {
-		event.Publish(w.eventbus, positionedData{DataEvent: DataEvent{Data: DropNotice(lost)}, end: end})
+		event.Publish(w.eventbus, positionedData{DataEvent: DataEvent{Data: DropNotice(lost)}, end: end, lost: lost})
 	}
 }
 
@@ -255,6 +259,7 @@ func (w *Monitor) publishNotice(lost, end uint64) {
 func (w *Monitor) broadcastLoop() {
 	for msg := range w.broadcastCh {
 		w.publishNotice(msg.lost, msg.end-uint64(len(msg.Data)))
+		msg.lost = 0 // reported
 		event.Publish(w.eventbus, msg)
 		w.publishNotice(w.takeTrailingDrops())
 	}

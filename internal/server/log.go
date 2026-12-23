@@ -139,11 +139,16 @@ func newLogQueue(size int) *logQueue {
 	return &logQueue{ch: make(chan []byte, size)}
 }
 
-// add queues data, after a notice for what was dropped before it. It never
-// blocks on the client.
-func (q *logQueue) add(data []byte) {
+// add queues data, after a notice for what was dropped before it. If lost is
+// not zero, data is itself a notice for that many bytes and joins the count. It
+// never blocks on the client.
+func (q *logQueue) add(data []byte, lost uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if lost > 0 {
+		q.lost += lost
+		data = nil
+	}
 	out := data
 	if q.lost > 0 {
 		out = append(logmon.DropNotice(q.lost), data...)
