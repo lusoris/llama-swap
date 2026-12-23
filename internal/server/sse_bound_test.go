@@ -149,6 +149,16 @@ func TestServer_LogStreamSetsStreamHeaders(t *testing.T) {
 	}
 }
 
+// wantNoStreamHeaders reports every log stream header left on an error response.
+func wantNoStreamHeaders(t *testing.T, header http.Header) {
+	t.Helper()
+	for _, h := range []string{"X-Accel-Buffering", "Transfer-Encoding", "X-Content-Type-Options"} {
+		if v := header.Get(h); v != "" {
+			t.Errorf("%s = %q on the error response, want unset", h, v)
+		}
+	}
+}
+
 func TestServer_LogStreamErrorsCarryNoStreamHeaders(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	for _, tc := range []struct {
@@ -181,11 +191,7 @@ func TestServer_LogStreamErrorsCarryNoStreamHeaders(t *testing.T) {
 			if rec.Code != tc.want {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
 			}
-			for _, h := range []string{"X-Accel-Buffering", "Transfer-Encoding", "X-Content-Type-Options"} {
-				if v := rec.Header().Get(h); v != "" {
-					t.Errorf("%s = %q on the error response, want unset", h, v)
-				}
-			}
+			wantNoStreamHeaders(t, rec.Header())
 		})
 	}
 }
