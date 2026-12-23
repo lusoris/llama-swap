@@ -15,10 +15,6 @@ const DataEventID = 0x04
 
 type DataEvent struct {
 	Data []byte
-
-	// end is the monitor's written byte count right after Data, or for a drop
-	// notice right after the last dropped write.
-	end uint64
 }
 
 func (e DataEvent) Type() uint32 {
@@ -103,6 +99,13 @@ const (
 	BufferSize = 100 * 1024
 )
 
+// positionedData is a DataEvent with its place in the log.
+type positionedData struct {
+	DataEvent
+	end  uint64 // Monitor.written after Data, or after the lost bytes for a notice
+	lost uint64 // bytes dropped right before Data
+}
+
 type Monitor struct {
 	eventbus *event.Dispatcher
 	mu       sync.RWMutex
@@ -115,9 +118,8 @@ type Monitor struct {
 	// broadcastCh hands log data to a dedicated goroutine that owns the
 	// (backpressuring) event bus. Write performs a non-blocking send so that
 	// slow subscribers can never stall the upstream process's stdout drain.
-	broadcastCh chan DataEvent
-	dropped     uint64 // bytes not yet reported, guarded by bufferMu
-	droppedEnd  uint64 // DataEvent.end of the last dropped write, guarded by bufferMu
+	broadcastCh chan positionedData
+	dropped     uint64 // bytes dropped since the last queued write, guarded by bufferMu
 
 	level      Level
 	prefix     string
@@ -133,7 +135,7 @@ func NewWriter(stdout io.Writer) *Monitor {
 		eventbus:    event.NewDispatcherConfig(1000),
 		buffer:      nil,
 		stdout:      stdout,
-		broadcastCh: make(chan DataEvent, 1024),
+		broadcastCh: make(chan positionedData, 1024),
 		level:       LevelInfo,
 		prefix:      "",
 		timeFormat:  "",
@@ -164,7 +166,8 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 	w.written += uint64(len(p))
 
 	select {
-	case w.broadcastCh <- DataEvent{Data: bufferCopy, end: w.written}:
+	case w.broadcastCh <- positionedData{DataEvent: DataEvent{Data: bufferCopy}, end: w.written, lost: w.dropped}:
+		w.dropped = 0
 	default:
 		// Subscribers (e.g. the web UI log stream) can't keep up. Drop the
 		// live broadcast rather than block: for the upstream monitor Write
@@ -173,7 +176,6 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 		// reconnecting clients, and the dropped bytes are reported in-stream
 		// below.
 		w.dropped += uint64(len(p))
-		w.droppedEnd = w.written
 	}
 	return n, nil
 }
@@ -196,16 +198,16 @@ func (w *Monitor) Clear() {
 }
 
 func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
-	return event.Subscribe(w.eventbus, func(e DataEvent) {
+	return event.Subscribe(w.eventbus, func(e positionedData) {
 		callback(e.Data)
 	})
 }
 
 // Follow returns the history and subscribes callback to the data written
-// after it, in one step: a write is either in the returned history or passed
-// to callback, never both and never neither. callback can run before Follow
-// returns. As with OnLogData, data dropped for slow subscribers is replaced by
-// a notice; its byte count can include dropped data that the history holds.
+// after it, in one step, so no write reaches the caller twice or falls between
+// the two. callback can run before Follow returns. As with OnLogData, data
+// dropped for slow subscribers is replaced by a notice; its byte count can
+// include dropped data that the history holds.
 func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel context.CancelFunc) {
 	// Holding the lock keeps Write out between the two steps.
 	w.bufferMu.RLock()
@@ -214,7 +216,7 @@ func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel con
 		history = w.buffer.GetHistory()
 	}
 	start := w.written
-	cancel = event.Subscribe(w.eventbus, func(e DataEvent) {
+	cancel = event.Subscribe(w.eventbus, func(e positionedData) {
 		// Written before Follow, published after it.
 		if e.end > start {
 			callback(e.Data)
@@ -223,27 +225,38 @@ func (w *Monitor) Follow(callback func(data []byte)) (history []byte, cancel con
 	return history, cancel
 }
 
-// takeDropped returns the dropped bytes not reported yet and the position of the
-// last one, and resets the count.
-func (w *Monitor) takeDropped() (count, end uint64) {
+// DropNotice is the marker that stands in a live stream for lost log data.
+func DropNotice(bytes uint64) []byte {
+	return fmt.Appendf(nil, "\n— %d bytes dropped —\n", bytes)
+}
+
+// takeTrailingDrops returns and resets the dropped bytes that no queued write
+// will report, with the position after them.
+func (w *Monitor) takeTrailingDrops() (count, end uint64) {
 	w.bufferMu.Lock()
 	defer w.bufferMu.Unlock()
+	if len(w.broadcastCh) > 0 {
+		return 0, 0
+	}
 	count = w.dropped
 	w.dropped = 0
-	return count, w.droppedEnd
+	return count, w.written
+}
+
+func (w *Monitor) publishNotice(lost, end uint64) {
+	if lost > 0 {
+		event.Publish(w.eventbus, positionedData{DataEvent: DataEvent{Data: DropNotice(lost)}, end: end})
+	}
 }
 
 // broadcastLoop is the only place that publishes to the (backpressuring)
-// event bus. If subscribers are slow it blocks here, never on Write. Before
-// delivering a message it flushes any pending dropped-byte count as an
-// in-stream marker so the UI shows where the gap is.
+// event bus. If subscribers are slow it blocks here, never on Write. Dropped
+// bytes are reported by an in-stream marker where the gap is.
 func (w *Monitor) broadcastLoop() {
 	for msg := range w.broadcastCh {
-		if dropped, end := w.takeDropped(); dropped > 0 {
-			notice := fmt.Appendf(nil, "\n— %d bytes dropped —\n", dropped)
-			event.Publish(w.eventbus, DataEvent{Data: notice, end: end})
-		}
+		w.publishNotice(msg.lost, msg.end-uint64(len(msg.Data)))
 		event.Publish(w.eventbus, msg)
+		w.publishNotice(w.takeTrailingDrops())
 	}
 }
 

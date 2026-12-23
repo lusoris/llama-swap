@@ -86,6 +86,13 @@ func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
+func mustWrite(t *testing.T, w io.Writer, data string) {
+	t.Helper()
+	if _, err := io.WriteString(w, data); err != nil {
+		t.Errorf("write %q: %v", data, err)
+	}
+}
+
 // writePublished writes line and returns once every current subscriber's
 // queue holds it, so a later subscriber can no longer receive it.
 func writePublished(t *testing.T, log *logmon.Monitor, line string) {
@@ -97,7 +104,7 @@ func writePublished(t *testing.T, log *logmon.Monitor, line string) {
 			once.Do(func() { close(published) })
 		}
 	})()
-	log.Write([]byte(line + "\n"))
+	mustWrite(t, log, line+"\n")
 	waitClosed(t, published, line+" to be published")
 }
 
@@ -106,12 +113,12 @@ func writePublished(t *testing.T, log *logmon.Monitor, line string) {
 func TestServer_LogStream_KeepsLinesWrittenDuringConnect(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	log := s.logs.UpstreamLogs
-	log.Write([]byte("HISTORY\n"))
+	mustWrite(t, log, "HISTORY\n")
 
 	burst := strings.Repeat("BURST\n", 100)
 	w := &connectWriter{onFirstWrite: func() {
 		for range 100 {
-			log.Write([]byte("BURST\n"))
+			mustWrite(t, log, "BURST\n")
 		}
 		writePublished(t, log, "DURING")
 	}}
@@ -120,7 +127,7 @@ func TestServer_LogStream_KeepsLinesWrittenDuringConnect(t *testing.T) {
 	if !w.waitFor("HISTORY") {
 		t.Fatalf("history missing; body=%q", w.String())
 	}
-	log.Write([]byte("AFTER\n"))
+	mustWrite(t, log, "AFTER\n")
 	w.waitFor("AFTER")
 	if got, want := w.String(), "HISTORY\n"+burst+"DURING\nAFTER\n"; got != want {
 		t.Errorf("body = %q, want %q", got, want)
@@ -149,7 +156,7 @@ func stallPublishing(t *testing.T, log *logmon.Monitor) (lines []string, resume 
 	write := func(i int) {
 		line := fmt.Sprintf("line-%04d;", i)
 		lines = append(lines, line)
-		log.Write([]byte(line))
+		mustWrite(t, log, line)
 	}
 	write(0)
 	waitClosed(t, stalled, "the subscriber to stall")
@@ -180,7 +187,7 @@ func TestServer_LogStreams_DoNotRepeatHistory(t *testing.T) {
 			// such a handler time to do so, or it would miss the repeated lines.
 			time.Sleep(100 * time.Millisecond)
 			resume()
-			s.logs.UpstreamLogs.Write([]byte("AFTER"))
+			mustWrite(t, s.logs.UpstreamLogs, "AFTER")
 			if !w.waitFor("AFTER") {
 				t.Error("line written after connecting is missing")
 			}
@@ -198,7 +205,7 @@ func TestServer_LogStreams_DoNotRepeatHistory(t *testing.T) {
 // Live data that arrives while the history is being sent comes after it.
 func TestServer_FollowLog_SendsHistoryFirst(t *testing.T) {
 	log := logmon.NewWriter(io.Discard)
-	log.Write([]byte("HISTORY\n"))
+	mustWrite(t, log, "HISTORY\n")
 
 	var mu sync.Mutex
 	var got []string
@@ -223,5 +230,26 @@ func TestServer_FollowLog_SendsHistoryFirst(t *testing.T) {
 	defer mu.Unlock()
 	if want := []string{"HISTORY\n", "LIVE\n"}; !slices.Equal(got, want) {
 		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
+// A slow client is told how much it missed, where it missed it.
+func TestServer_QueueOrReport_ReportsDroppedData(t *testing.T) {
+	queue := make(chan []byte, 1)
+	send := queueOrReport(queue)
+
+	send([]byte("a"))
+	send([]byte("bb"))
+	send([]byte("ccc"))
+	if got := string(<-queue); got != "a" {
+		t.Errorf("first data = %q, want a", got)
+	}
+	send([]byte("d"))
+	if got, want := string(<-queue), "\n— 5 bytes dropped —\nd"; got != want {
+		t.Errorf("data after the gap = %q, want %q", got, want)
+	}
+	send([]byte("e"))
+	if got := string(<-queue); got != "e" {
+		t.Errorf("later data = %q, want e", got)
 	}
 }

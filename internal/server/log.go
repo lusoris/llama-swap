@@ -87,18 +87,14 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	sendChan := make(chan []byte, 1024)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	history, cancelSub := logger.Follow(func(data []byte) {
-		select {
-		case sendChan <- data:
-		case <-ctx.Done():
-		default:
-		}
-	})
+	history, cancelSub := logger.Follow(queueOrReport(sendChan))
 	defer cancelSub()
 
 	_, skipHistory := r.URL.Query()["no-history"]
 	if !skipHistory && len(history) != 0 {
-		w.Write(history)
+		if _, err := w.Write(history); err != nil {
+			return
+		}
 		flusher.Flush()
 	}
 
@@ -109,8 +105,29 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		case <-s.shutdownCtx.Done():
 			return
 		case data := <-sendChan:
-			w.Write(data)
+			if _, err := w.Write(data); err != nil {
+				return
+			}
 			flusher.Flush()
+		}
+	}
+}
+
+// queueOrReport returns a log callback that never blocks. Data that finds queue
+// full is dropped, and the next queued data starts with a notice for it. The
+// callback must not run concurrently with itself.
+func queueOrReport(queue chan<- []byte) func(data []byte) {
+	lost := uint64(0)
+	return func(data []byte) {
+		out := data
+		if lost > 0 {
+			out = append(logmon.DropNotice(lost), data...)
+		}
+		select {
+		case queue <- out:
+			lost = 0
+		default:
+			lost += uint64(len(data))
 		}
 	}
 }

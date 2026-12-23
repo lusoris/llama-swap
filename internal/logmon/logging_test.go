@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -272,7 +274,7 @@ func TestLogMonitor_FollowSplitsWritesExactlyOnce(t *testing.T) {
 		for id := range 4 {
 			wg.Go(func() {
 				for n := range 4 {
-					fmt.Fprintf(lm, "%02d-%d-%d;", i, id, n)
+					mustWrite(t, lm, fmt.Sprintf("%02d-%d-%d;", i, id, n))
 				}
 			})
 		}
@@ -306,6 +308,13 @@ func TestLogMonitor_FollowSplitsWritesExactlyOnce(t *testing.T) {
 	}
 }
 
+func mustWrite(t *testing.T, w io.Writer, data string) {
+	t.Helper()
+	if _, err := io.WriteString(w, data); err != nil {
+		t.Errorf("write %q: %v", data, err)
+	}
+}
+
 // stallAndFlood blocks lm's publisher with a stalled subscriber and writes 4001
 // bytes, more than the queues hold, so some are dropped. release lets the
 // publisher continue.
@@ -325,14 +334,14 @@ func stallAndFlood(t *testing.T, lm *Monitor) (release func()) {
 		cancel()
 	})
 
-	lm.Write([]byte("x"))
+	mustWrite(t, lm, "x")
 	select {
 	case <-stalled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the subscriber did not stall")
 	}
 	for range 4000 {
-		lm.Write([]byte("x"))
+		mustWrite(t, lm, "x")
 	}
 	return release
 }
@@ -358,7 +367,7 @@ func TestLogMonitor_FollowSkipsNoticeForHistory(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	lm.Write([]byte("AFTER"))
+	mustWrite(t, lm, "AFTER")
 	select {
 	case got := <-live:
 		if got != "AFTER" {
@@ -369,33 +378,101 @@ func TestLogMonitor_FollowSkipsNoticeForHistory(t *testing.T) {
 	}
 }
 
-// Data dropped after Follow is not in the history, so the follower must be told.
+// writeUntilDropped writes until the last write was dropped and returns the
+// number of bytes in lm's history. The publisher must be blocked.
+func writeUntilDropped(t *testing.T, lm *Monitor) int {
+	t.Helper()
+	for range 5000 {
+		lm.bufferMu.RLock()
+		dropped := lm.dropped
+		lm.bufferMu.RUnlock()
+		if dropped > 0 {
+			return len(lm.GetHistory())
+		}
+		mustWrite(t, lm, "x")
+	}
+	t.Fatal("no write was dropped")
+	return 0
+}
+
+// followText collects the live data of a follower that joins now.
+func followText(t *testing.T, lm *Monitor) (text func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var live []byte
+	_, cancel := lm.Follow(func(data []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		live = append(live, data...)
+	})
+	t.Cleanup(cancel)
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return string(live)
+	}
+}
+
+// checkGaps waits until text ends with a drop notice and tail, and checks that
+// the bytes shown and the bytes reported as dropped add up to total.
+func checkGaps(t *testing.T, text func() string, tail string, total int) {
+	t.Helper()
+	notice := regexp.MustCompile(`\n— (\d+) bytes dropped —\n`)
+	end := regexp.MustCompile(`\n— \d+ bytes dropped —\n` + tail + `$`)
+	var got string
+	for range 500 {
+		if got = text(); end.MatchString(got) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !end.MatchString(got) {
+		t.Fatalf("live data does not end with a drop notice and %q: ...%q", tail, got[max(0, len(got)-60):])
+	}
+	sum := strings.Count(got, "x")
+	for _, m := range notice.FindAllStringSubmatch(got, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum += n
+	}
+	if sum != total {
+		t.Errorf("shown and dropped bytes add up to %d, want %d", sum, total)
+	}
+}
+
+// Data dropped after Follow is not in the history, so the follower must be
+// told, after the older data and without waiting for another write.
 func TestLogMonitor_FollowReportsLaterDrops(t *testing.T) {
 	lm := NewWriter(io.Discard)
-	notice := make(chan struct{}, 1)
-	_, cancel := lm.Follow(func(data []byte) {
-		if strings.Contains(string(data), "bytes dropped") {
-			select {
-			case notice <- struct{}{}:
-			default:
-			}
-		}
-	})
-	defer cancel()
+	text := followText(t, lm)
+	release := stallAndFlood(t, lm)
+	total := writeUntilDropped(t, lm)
+	release()
+	checkGaps(t, text, "", total)
+}
 
-	stallAndFlood(t, lm)()
-	select {
-	case <-notice:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the follower got no notice for the dropped data")
-	}
+// A write queued behind dropped data comes right after the notice for it, not
+// after older data that was still queued.
+func TestLogMonitor_DropNoticeMarksTheGap(t *testing.T) {
+	lm := NewWriter(io.Discard)
+	text := followText(t, lm)
+	release := stallAndFlood(t, lm)
+
+	total := writeUntilDropped(t, lm)
+	// Make room for one write while the publisher is still blocked.
+	taken := <-lm.broadcastCh
+	mustWrite(t, lm, "MID")
+	release()
+	checkGaps(t, text, "MID", total-len(taken.Data)-int(taken.lost))
 }
 
 // Clear drops the history but not the position, so a follower that joined
 // before it still gets what is written after it.
 func TestLogMonitor_FollowAcrossClear(t *testing.T) {
 	lm := NewWriter(io.Discard)
-	lm.Write([]byte("OLD"))
+	mustWrite(t, lm, "OLD")
 
 	live := make(chan string, 4)
 	history, cancel := lm.Follow(func(data []byte) { live <- string(data) })
@@ -411,7 +488,7 @@ func TestLogMonitor_FollowAcrossClear(t *testing.T) {
 		t.Errorf("history after Clear = %q, want none", later)
 	}
 
-	lm.Write([]byte("NEW"))
+	mustWrite(t, lm, "NEW")
 	select {
 	case got := <-live:
 		if got != "NEW" {
