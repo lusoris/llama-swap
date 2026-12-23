@@ -800,6 +800,176 @@ func TestTestifyFlushIfZeroCount(t *testing.T) {
 	// ruleid: go-test-negative-only-flush
 	assert.False(t, w.Flushed)
 }
+
+func delFirst(w http.ResponseWriter) {
+	// ok: go-stream-headers-before-flusher-check
+	w.Header().Del("X-Accel-Buffering")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func TestSignTypedZero(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= time.Duration(0) {
+		t.Fatal("sign")
+	}
+	// ok: go-test-sign-only-result
+	if n <= limit(10) {
+		t.Fatal("small")
+	}
+}
+
+func TestTestifyTypedZero(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	assert.Greater(t, n, int64(0))
+	// ruleid: go-test-sign-only-result
+	require.Greaterf(t, n, time.Duration(0), "n")
+	// ruleid: go-test-sign-only-result
+	assert.Greater(t, n, 0.0)
+	// ok: go-test-sign-only-result
+	assert.Greater(t, n, int64(10))
+	// ok: go-test-sign-only-result
+	assert.Greaterf(t, n, 6, "n")
+}
+
+func TestSignLogged(t *testing.T) {
+	n := count()
+	// ok: go-test-sign-only-result
+	if n <= 0 {
+		t.Log("sign")
+	}
+}
+
+func TestTestifyProcessID(t *testing.T) {
+	// ok: go-test-sign-only-result
+	assert.Positive(t, processID)
+	// ok: go-test-sign-only-result
+	assert.Positive(t, process_id)
+	// ok: go-test-sign-only-result
+	assert.Positive(t, cmd.ProcessID)
+}
+
+func TestFlushedLogged(t *testing.T) {
+	w := send()
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Log("flushed")
+	}
+}
+
+func TestZeroCountIfEveryForm(t *testing.T) {
+	w := send()
+	if w.writes != 0 {
+		t.Fatal("written")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatalf("flushed %v", w)
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Error("flushed")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Errorf("flushed %v", w)
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fail()
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.FailNow()
+	}
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+	// ruleid: go-test-negative-only-flush
+	assert.Falsef(t, w.Flushed, "f")
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Log("flushed")
+	}
+}
+
+func TestZeroCountEqualEveryForm(t *testing.T) {
+	w := send()
+	require.Equal(t, 0, w.writes)
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatalf("flushed %v", w)
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Error("flushed")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Errorf("flushed %v", w)
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fail()
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.FailNow()
+	}
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+	// ruleid: go-test-negative-only-flush
+	assert.Falsef(t, w.Flushed, "f")
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Log("flushed")
+	}
+}
+
+func TestProcessIDNames(t *testing.T) {
+	// ok: go-test-sign-only-result
+	if childPID <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	assert.Positive(t, childPID)
+	// ok: go-test-sign-only-result
+	if childPid <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	assert.Positive(t, childPid)
+	// ok: go-test-sign-only-result
+	if childProcessID <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	assert.Positive(t, childProcessID)
+	// ok: go-test-sign-only-result
+	if childProcessId <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	assert.Positive(t, childProcessId)
+	// ok: go-test-sign-only-result
+	if child_pid <= 0 {
+		t.Fatal("no process")
+	}
+	// ok: go-test-sign-only-result
+	assert.Positive(t, child_pid)
+}
 GO
 } > "$plant/review-lessons-go.go"
 
