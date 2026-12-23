@@ -290,15 +290,145 @@ func checkNoOtherRuleDisablesDigest(t *testing.T, cfg renovateConfig, ruleIdx in
 		if i == ruleIdx {
 			continue
 		}
-		if slices.Contains(otherRule.MatchFileNames, "docker/unified/build-image.sh") {
-			if otherRule.Enabled != nil && !*otherRule.Enabled {
-				if slices.Contains(otherRule.MatchUpdateTypes, "digest") {
-					t.Errorf("other packageRule[%d] (%q) matches docker/unified/build-image.sh and disables digest updates",
-						i, otherRule.Description)
-				}
-			}
+		if file := digestDisabledCUDAFile(otherRule); file != "" {
+			t.Errorf("other packageRule[%d] (%q) may disable digest updates for %s: no selector proves it cannot match", i, otherRule.Description, file)
 		}
 	}
+}
+
+func digestDisabledCUDAFile(rule renovatePackageRule) string {
+	if rule.Enabled == nil || *rule.Enabled || isPraetorEngineRule(rule) {
+		return ""
+	}
+	if updateTypesExcludeDigest(rule.MatchUpdateTypes) {
+		return ""
+	}
+	if literalSelectorExcludes(rule.MatchDepNames, "nvidia/cuda") ||
+		literalSelectorExcludes(rule.MatchPackageNames, "nvidia/cuda") {
+		return ""
+	}
+	for _, file := range cudaHoldFiles {
+		if !literalSelectorExcludes(rule.MatchFileNames, file) {
+			return file
+		}
+	}
+	return ""
+}
+
+func updateTypesExcludeDigest(updateTypes []string) bool {
+	return len(updateTypes) != 0 && !slices.Contains(updateTypes, "digest") &&
+		!slices.Contains(updateTypes, "pinDigest")
+}
+
+func literalSelectorExcludes(selectors []string, value string) bool {
+	if len(selectors) == 0 {
+		return false
+	}
+	for _, selector := range selectors {
+		if !isPlainSelectorLiteral(selector) || strings.EqualFold(selector, value) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainSelectorLiteral(selector string) bool {
+	if selector == "" || strings.ContainsAny(selector, `*?[]{}()!+@\,`) ||
+		strings.HasPrefix(selector, "/") || strings.HasSuffix(selector, "/") ||
+		strings.Contains(selector, "//") {
+		return false
+	}
+	for _, segment := range strings.Split(selector, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRenovate_DisabledDigestRuleSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule renovatePackageRule
+		want bool
+	}{
+		{"no_update_types", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}}, true},
+		{"file_double_slash_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker//unified/**"}}, true},
+		{"file_parent_segment_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/../docker/unified/**"}}, true},
+		{"file_nonmatching_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/**"}}, true},
+		{"dependency_nonmatching_glob", renovatePackageRule{Enabled: new(false), MatchDepNames: []string{"al*"}}, true},
+		{"praetor_engine", renovatePackageRule{Enabled: new(false), MatchPackageNames: []string{"cordanaLLM/praetor/**"}}, false},
+		{"devcontainer", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{".devcontainer/devcontainer.json"}}, false},
+		{"npm_renovate_config", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"renovate.json"}, MatchDepNames: []string{"npm"}}, false},
+		{"glob_file_other_dependency", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker//unified/**"}, MatchDepNames: []string{"alpine"}}, false},
+		{"major_only", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/build-image.sh"}, MatchUpdateTypes: []string{"major"}}, false},
+		{"negative_file", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"docker/unified/**", "!docker/unified/**"}}, true},
+		{"file_nonmatching_regex", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{`/^ui\//`}}, true},
+		{"file_uppercase_exact", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"DOCKER/UNIFIED/RUNTIME.DOCKERFILE"}}, true},
+		{"file_mixed_literal_glob", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/package.json", "ui/**"}}, true},
+		{"file_plain_double_slash", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui//package.json"}}, true},
+		{"file_plain_parent_segment", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/../package.json"}}, true},
+		{"file_trailing_slash", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/"}}, true},
+		{"file_dot_segment", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui/./package.json"}}, true},
+		{"file_comma", renovatePackageRule{Enabled: new(false), MatchFileNames: []string{"ui,package.json"}}, true},
+		{"package_other_literal", renovatePackageRule{Enabled: new(false), MatchPackageNames: []string{"alpine"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := digestDisabledCUDAFile(tc.rule) != ""
+			if got != tc.want {
+				t.Errorf("digestDisabledCUDAFile() flagged = %t; want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+var cudaHoldFiles = []string{
+	"docker/unified/build-image.sh",
+	"docker/unified/base-cuda.Dockerfile",
+	"docker/unified/runtime.Dockerfile",
+}
+
+func checkCUDAHoldFiles(rule renovatePackageRule) error {
+	if len(rule.MatchFileNames) != len(cudaHoldFiles) {
+		return fmt.Errorf("CUDA hold matches %d files, want %d: %v", len(rule.MatchFileNames), len(cudaHoldFiles), rule.MatchFileNames)
+	}
+	for _, file := range cudaHoldFiles {
+		if !slices.Contains(rule.MatchFileNames, file) {
+			return fmt.Errorf("CUDA hold missing %s", file)
+		}
+	}
+	return nil
+}
+
+func TestRenovate_CUDAHoldCoversDefaults(t *testing.T) {
+	cfg := loadRenovateConfig(t, "renovate.json")
+	rule, ruleIdx := findCUDAPackageRule(t, cfg)
+
+	t.Run("AllFiles", func(t *testing.T) {
+		if err := checkCUDAHoldFiles(rule); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkReviewedDisablingRules(cfg.PackageRules); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, missing := range cudaHoldFiles[1:] {
+		t.Run("Missing_"+missing, func(t *testing.T) {
+			withoutFile := rule
+			withoutFile.MatchFileNames = slices.DeleteFunc(slices.Clone(rule.MatchFileNames), func(file string) bool {
+				return file == missing
+			})
+			if err := checkCUDAHoldFiles(withoutFile); err == nil {
+				t.Fatalf("CUDA hold missing %s passed", missing)
+			}
+		})
+	}
+
+	t.Run("DigestAllowed", func(t *testing.T) {
+		checkUpdateTypesExact(t, ruleIdx, rule.MatchUpdateTypes)
+		checkNoOtherRuleDisablesDigest(t, cfg, ruleIdx)
+	})
 }
 
 func TestRenovateCUDAPolicyDigestOnly(t *testing.T) {
@@ -932,7 +1062,7 @@ func checkUITypescriptSkips70(rules []renovatePackageRule) error {
 // naming praetor) because praetorctl adopt owns its package list.
 var reviewedDisablingRules = []string{
 	`{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}`,
-	`{"matchDepNames":["nvidia/cuda"],"matchFileNames":["docker/unified/build-image.sh"],"matchUpdateTypes":["major","minor","patch"]}`,
+	`{"matchDepNames":["nvidia/cuda"],"matchFileNames":["docker/unified/build-image.sh","docker/unified/base-cuda.Dockerfile","docker/unified/runtime.Dockerfile"],"matchUpdateTypes":["major","minor","patch"]}`,
 	`{"matchDepNames":["npm"],"matchFileNames":["renovate.json"],"matchManagers":["renovate-config"]}`,
 }
 
