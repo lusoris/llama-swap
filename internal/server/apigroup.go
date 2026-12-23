@@ -769,17 +769,28 @@ func (s *Server) handleAPILogEvents(w http.ResponseWriter, r *http.Request) {
 
 		unsubscribe := make([]context.CancelFunc, 0, len(streams))
 		for id, log := range streams {
-			unsubscribe = append(unsubscribe, log.OnLogData(func(data []byte) { sendLogData(id, data) }))
-		}
-		if !skipHistory {
-			for id, log := range streams {
-				if history := log.GetHistory(); len(history) != 0 {
-					sendLogData(id, history)
-				}
-			}
+			unsubscribe = append(unsubscribe, followLog(log, skipHistory, func(data []byte) { sendLogData(id, data) }))
 		}
 		return func() { cancelAll(unsubscribe) }
 	})
+}
+
+// followLog sends log's history, unless skipHistory is set, and then every
+// later write that is not dropped until the returned function is called.
+func followLog(log *logmon.Monitor, skipHistory bool, send func(data []byte)) context.CancelFunc {
+	// Live data can arrive before Follow returns; hold it back until the
+	// history is sent.
+	historySent := make(chan struct{})
+	defer close(historySent)
+
+	history, cancel := log.Follow(func(data []byte, _ uint64) {
+		<-historySent
+		send(data)
+	})
+	if !skipHistory && len(history) != 0 {
+		send(history)
+	}
+	return cancel
 }
 
 // cancelAll calls every cancel function, last first, matching the order

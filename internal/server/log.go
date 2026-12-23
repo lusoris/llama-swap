@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
@@ -83,37 +86,92 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	// prevent nginx from buffering streamed logs
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	_, skipHistory := r.URL.Query()["no-history"]
-	if !skipHistory {
-		if history := logger.GetHistory(); len(history) != 0 {
-			w.Write(history)
-			flusher.Flush()
-		}
-	}
-
-	sendChan := make(chan []byte, 10)
+	// Lines logged while the history is being written wait here.
+	queue := newLogQueue(1024)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	cancelSub := logger.OnLogData(func(data []byte) {
-		select {
-		case sendChan <- data:
-		case <-ctx.Done():
-		default:
-		}
-	})
+	history, cancelSub := logger.Follow(queue.add)
 	defer cancelSub()
 
+	_, skipHistory := r.URL.Query()["no-history"]
+	if !skipHistory && len(history) != 0 {
+		if _, err := w.Write(history); err != nil { // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter, Semgrep_go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- text/plain with nosniff, no HTML; category D, added 2026-12-23
+			return
+		}
+		flusher.Flush()
+	}
+
+	s.streamLogQueue(ctx, w, flusher, queue)
+}
+
+// streamLogQueue writes queued log data to the client until the client
+// disconnects, a write fails or the server shuts down.
+func (s *Server) streamLogQueue(ctx context.Context, w io.Writer, flusher http.Flusher, queue *logQueue) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.shutdownCtx.Done():
 			return
-		case data := <-sendChan:
-			w.Write(data)
+		case data := <-queue.ch:
+			// Nothing may be logged for a long time, so do not leave a loss
+			// at the end for the next data to report.
+			if notice := queue.takeTrailingLoss(); notice != nil {
+				data = slices.Concat(data, notice) // data is shared, so copy it
+			}
+			if _, err := w.Write(data); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
+}
+
+// logQueue holds log data for one client. When it is full, data is dropped and
+// a notice takes its place in the stream.
+type logQueue struct {
+	ch   chan []byte
+	mu   sync.Mutex
+	lost uint64 // bytes dropped and not yet reported, guarded by mu
+}
+
+func newLogQueue(size int) *logQueue {
+	return &logQueue{ch: make(chan []byte, size)}
+}
+
+// add queues data, after a notice for what was dropped before it. If lost is
+// not zero, data is itself a notice for that many bytes and joins the count. It
+// never blocks on the client.
+func (q *logQueue) add(data []byte, lost uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if lost > 0 {
+		q.lost += lost
+		data = nil
+	}
+	out := data
+	if q.lost > 0 {
+		out = append(logmon.DropNotice(q.lost), data...)
+	}
+	select {
+	case q.ch <- out:
+		q.lost = 0
+	default:
+		q.lost += uint64(len(data))
+	}
+}
+
+// takeTrailingLoss returns a notice for dropped data that no queued data
+// reports, or nil.
+func (q *logQueue) takeTrailingLoss() []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.lost == 0 || len(q.ch) > 0 {
+		return nil
+	}
+	notice := logmon.DropNotice(q.lost)
+	q.lost = 0
+	return notice
 }
 
 // requestLogPathSkips lists path prefixes excluded from the access log because
