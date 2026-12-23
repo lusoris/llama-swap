@@ -234,22 +234,71 @@ func TestServer_FollowLog_SendsHistoryFirst(t *testing.T) {
 }
 
 // A slow client is told how much it missed, where it missed it.
-func TestServer_QueueOrReport_ReportsDroppedData(t *testing.T) {
-	queue := make(chan []byte, 1)
-	send := queueOrReport(queue)
+func TestServer_LogQueue_ReportsDroppedData(t *testing.T) {
+	queue := newLogQueue(1)
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-queue.ch:
+			if string(got) != want {
+				t.Errorf("queued data = %q, want %q", got, want)
+			}
+		default:
+			t.Errorf("queue is empty, want %q", want)
+		}
+	}
 
-	send([]byte("a"))
-	send([]byte("bb"))
-	send([]byte("ccc"))
-	if got := string(<-queue); got != "a" {
-		t.Errorf("first data = %q, want a", got)
+	queue.add([]byte("a"))
+	queue.add([]byte("bb"))
+	queue.add([]byte("ccc"))
+	if got := queue.takeTrailingLoss(); got != nil {
+		t.Errorf("notice %q came before older queued data", got)
 	}
-	send([]byte("d"))
-	if got, want := string(<-queue), "\n— 5 bytes dropped —\nd"; got != want {
-		t.Errorf("data after the gap = %q, want %q", got, want)
+	next("a")
+	queue.add([]byte("d"))
+	next("\n— 5 bytes dropped —\nd")
+	queue.add([]byte("e"))
+	next("e")
+	if got := queue.takeTrailingLoss(); got != nil {
+		t.Errorf("notice %q without a loss", got)
 	}
-	send([]byte("e"))
-	if got := string(<-queue); got != "e" {
-		t.Errorf("later data = %q, want e", got)
+}
+
+// A client that missed the last data is told without waiting for more.
+func TestServer_LogStream_ReportsTrailingLoss(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	queue := newLogQueue(1)
+	queue.add([]byte("a"))
+	queue.add([]byte("bb"))
+
+	w := &connectWriter{}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.streamLogQueue(ctx, w, w, queue)
+	}()
+	w.waitFor("dropped —\n")
+	cancel()
+	waitClosed(t, done, "the stream to end")
+	if got, want := w.String(), "a\n— 2 bytes dropped —\n"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
 	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// A failed write ends the stream even when the context is still open.
+func TestServer_LogStream_StopsWhenWriteFails(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	queue := newLogQueue(1)
+	queue.add([]byte("a"))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.streamLogQueue(t.Context(), failingWriter{}, &connectWriter{}, queue)
+	}()
+	waitClosed(t, done, "the stream to end")
 }

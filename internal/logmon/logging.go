@@ -119,7 +119,7 @@ type Monitor struct {
 	// (backpressuring) event bus. Write performs a non-blocking send so that
 	// slow subscribers can never stall the upstream process's stdout drain.
 	broadcastCh chan positionedData
-	dropped     uint64 // bytes dropped since the last queued write, guarded by bufferMu
+	dropped     uint64 // bytes dropped and not yet reported, guarded by bufferMu
 
 	level      Level
 	prefix     string
