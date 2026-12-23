@@ -95,22 +95,56 @@ func (w noFlushWriter) WriteHeader(code int)        { w.rec.WriteHeader(code) }
 
 func TestServer_SSEWithoutFlusherSendsPlainError(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
-	rec := httptest.NewRecorder()
-	// Call serveSSE directly: ServeHTTP's middleware wraps the writer in one
-	// that flushes. The deadline bounds the stream if the check is missed.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events", nil)
-	s.serveSSE(noFlushWriter{rec}, req, "test", func(func(messageEnvelope)) func() { return func() {} })
+	// Call serveSSE directly: a plain test recorder always flushes.
+	for name, wrap := range map[string]func(http.ResponseWriter) http.ResponseWriter{
+		"bare": func(w http.ResponseWriter) http.ResponseWriter { return w },
+		"behind the access log": func(w http.ResponseWriter) http.ResponseWriter {
+			return &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			// The deadline bounds the stream if the check is missed.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events", nil)
+			s.serveSSE(wrap(noFlushWriter{rec}), req, "test", func(func(messageEnvelope)) func() { return func() {} })
 
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500", rec.Code)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", rec.Code)
+			}
+			// SendResponse sets its own Content-Type; the stream-only headers
+			// must not ride along on the error.
+			for _, h := range []string{"X-Accel-Buffering", "Connection", "Cache-Control"} {
+				if v := rec.Header().Get(h); v != "" {
+					t.Errorf("%s = %q on the error response, want unset", h, v)
+				}
+			}
+		})
 	}
-	// SendResponse sets its own Content-Type; the stream-only headers must
-	// not ride along on the error.
-	for _, h := range []string{"X-Accel-Buffering", "Connection", "Cache-Control"} {
-		if v := rec.Header().Get(h); v != "" {
-			t.Errorf("%s = %q on the error response, want unset", h, v)
+}
+
+// A log stream that starts carries the headers that keep proxies from
+// buffering it, also behind the access log wrapper.
+func TestServer_LogStreamSetsStreamHeaders(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the stream ends right after its history
+	rec := httptest.NewRecorder()
+	s.handleLogStream(&statusRecorder{ResponseWriter: rec, status: http.StatusOK},
+		httptest.NewRequestWithContext(ctx, http.MethodGet, "/logs/stream", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	for h, want := range map[string]string{
+		"Content-Type":           "text/plain",
+		"Transfer-Encoding":      "chunked",
+		"X-Content-Type-Options": "nosniff",
+		"X-Accel-Buffering":      "no",
+	} {
+		if got := rec.Header().Get(h); got != want {
+			t.Errorf("%s = %q, want %q", h, got, want)
 		}
 	}
 }

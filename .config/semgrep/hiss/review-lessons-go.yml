@@ -29,12 +29,12 @@ rules:
               - metavariable-regex:
                   metavariable: $SET
                   regex: ^(Set|Add)$
-              # Name and value are matched as one text: the first three headers
-              # only make sense on a stream, the other two only count with the
-              # stream's value, so no-store and text/plain are left alone.
+              # Name and value are matched as one text: the first two headers
+              # only make sense on a stream, the others only count with the
+              # stream's value, so no-store, close and text/plain are left alone.
               - metavariable-regex:
                   metavariable: $...ARGS
-                  regex: ^"(?i:(x-accel-buffering|transfer-encoding|connection)"|cache-control",\s*"no-cache\b|content-type",\s*"text/event-stream\b)
+                  regex: ^"(?i:(x-accel-buffering|transfer-encoding)"|connection",\s*"keep-alive\b|cache-control",\s*"no-cache\b|content-type",\s*"text/event-stream\b)
           - pattern: |
               setSSEHeaders($W)
               ...
@@ -57,6 +57,8 @@ rules:
 
   - id: go-test-sign-only-result
     patterns:
+      # "n < 1" is left alone: here it states a wanted minimum, such as a line
+      # number or "at least one entry".
       - pattern: |
           if <... $GOT <= 0 ...> {
             ...
@@ -66,9 +68,13 @@ rules:
       - metavariable-regex:
           metavariable: $FAIL
           regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
-      # An exact comparison in the same condition already rejects wrong values.
-      - pattern-not: |
-          if <... $GOT != $WANT ...> {
+      # An exact comparison in the same test already rejects wrong values.
+      - pattern-not-inside: |
+          func $NAME(...) {
+            ...
+            if <... $GOT != $WANT ...> {
+              ...
+            }
             ...
           }
       # A process id has no expected value to compare with.
@@ -158,6 +164,16 @@ rules:
                     if $W.writes != $WANT {
                       ...
                       $U.FailNow(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes == 0 {
+                      ...
+                      $U.$FATAL(...)
                       ...
                     }
                     ...

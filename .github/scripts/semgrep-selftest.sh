@@ -544,7 +544,7 @@ func helperCheckFirst(w http.ResponseWriter) {
 
 func otherCheck(w http.ResponseWriter, m map[string]int) {
 	// ok: go-stream-headers-before-flusher-check
-	w.Header().Set("Connection", "close")
+	w.Header().Set("Connection", "keep-alive")
 	n, ok := m["n"]
 	if !ok {
 		return
@@ -657,6 +657,57 @@ func TestZeroWrites(t *testing.T) {
 	w := send()
 	if w.writes != 0 {
 		t.Fatal("written")
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func closeFirst(w http.ResponseWriter) {
+	// ok: go-stream-headers-before-flusher-check
+	w.Header().Set("Connection", "close")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func TestBelowOne(t *testing.T) {
+	n := count()
+	// ok: go-test-sign-only-result
+	if n < 1 {
+		t.Fatal("want at least one")
+	}
+}
+
+func TestSignThenExact(t *testing.T) {
+	n := count()
+	// ok: go-test-sign-only-result
+	if n <= 0 {
+		t.Fatal("sign")
+	}
+	if n != 7 {
+		t.Fatalf("got %d", n)
+	}
+}
+
+func TestSomeWrite(t *testing.T) {
+	w := send()
+	if w.writes == 0 {
+		t.Fatal("write not attempted")
+	}
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestSomeWriteElsewhere(t *testing.T) {
+	w, other := sendBoth()
+	if other.writes == 0 {
+		t.Fatal("write not attempted")
 	}
 	// ruleid: go-test-negative-only-flush
 	if w.Flushed {
