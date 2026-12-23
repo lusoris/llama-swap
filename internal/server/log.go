@@ -59,11 +59,11 @@ func (s *Server) getLogger(logMonitorID string) (*logmon.Monitor, error) {
 // handleLogStream tails a log monitor: it writes the history then streams live
 // log data until the client disconnects or the server shuts down.
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain")
-	w.Header().Set("Transfer-Encoding", "chunked")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// prevent nginx from buffering streamed logs
-	w.Header().Set("X-Accel-Buffering", "no")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
 
 	logMonitorID := strings.TrimPrefix(r.PathValue("logMonitorID"), "/")
 	// Strip a query string if it leaked into the path segment.
@@ -77,11 +77,11 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		swaputil.SendResponse(w, r, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Transfer-Encoding", "chunked")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// prevent nginx from buffering streamed logs
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	_, skipHistory := r.URL.Query()["no-history"]
 	if !skipHistory {
@@ -103,9 +103,9 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	})
 	defer cancelSub()
 
-	for {
+	for ctx.Err() == nil {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-s.shutdownCtx.Done():
 			return

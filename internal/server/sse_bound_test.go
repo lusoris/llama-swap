@@ -114,3 +114,39 @@ func TestServer_SSEWithoutFlusherSendsPlainError(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_LogStreamErrorsCarryNoStreamHeaders(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	for _, tc := range []struct {
+		name      string
+		monitor   string
+		noFlusher bool
+		want      int
+	}{
+		{name: "no flusher", noFlusher: true, want: http.StatusInternalServerError},
+		{name: "unknown monitor", monitor: "no-such-model", want: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The deadline bounds the stream if an error exit is missed.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/logs/stream", nil)
+			req.SetPathValue("logMonitorID", tc.monitor)
+			rec := httptest.NewRecorder()
+			var w http.ResponseWriter = rec
+			if tc.noFlusher {
+				w = noFlushWriter{rec}
+			}
+			s.handleLogStream(w, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+			for _, h := range []string{"X-Accel-Buffering", "Transfer-Encoding", "X-Content-Type-Options"} {
+				if v := rec.Header().Get(h); v != "" {
+					t.Errorf("%s = %q on the error response, want unset", h, v)
+				}
+			}
+		})
+	}
+}

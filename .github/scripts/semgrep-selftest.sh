@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Plants the cases each HISS-08 rule must report, and the cases it must leave
+# Plants the cases each semgrep rule here must report, and the cases it must leave
 # alone, in a temporary folder and runs `semgrep scan --test` on them, so the
 # scan is proven to bite. The plants are written here rather than committed
 # because the repository's own scans would report them. Run it from the
@@ -86,6 +86,277 @@ printf '%s\n' \
   '	// ok: nosec-without-reason' \
   "	return exec.Command(p).Run() // $ns G204,G702 -- operator config argv, no shell" '}' \
   > "$plant/suppression-reason.go"
+
+# The review-lesson cases. Some of its rules apply to *_test.go files only.
+{
+  printf '%s\n' 'package hiss' '' 'import (' '	"net/http"' '	"testing"' ')'
+  printf '%s\n' \
+    '' \
+    'func xabFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("X-Accel-Buffering", "no")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func xabAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	w.Header().Set("X-Accel-Buffering", "no")' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func chunkedFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("Transfer-Encoding", "chunked")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func chunkedAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	w.Header().Set("Transfer-Encoding", "chunked")' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func keepAliveFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("Connection", "keep-alive")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func keepAliveAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	w.Header().Set("Connection", "keep-alive")' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func noCacheFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("Cache-Control", "no-cache")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func noCacheAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	w.Header().Set("Cache-Control", "no-cache")' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func eventStreamFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("Content-Type", "text/event-stream")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func eventStreamAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	w.Header().Set("Content-Type", "text/event-stream")' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func helperFirst(w http.ResponseWriter) {' \
+    '	// ruleid: go-stream-headers-before-flusher-check' \
+    '	setSSEHeaders(w)' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func helperAfter(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	setSSEHeaders(w)' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func plainText(w http.ResponseWriter) {' \
+    '	// ok: go-stream-headers-before-flusher-check' \
+    '	w.Header().Set("Content-Type", "text/plain")' \
+    '	f, ok := w.(http.Flusher)' \
+    '	if !ok {' \
+    '		return' \
+    '	}' \
+    '	f.Flush()' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestSignFatalf(t *testing.T) {' \
+    '	n, err := read()' \
+    '	// ruleid: go-test-sign-only-result' \
+    '	if err != nil || n <= 0 {' \
+    '		t.Fatalf("got %d, %v", n, err)' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestSignErrorf(t *testing.T) {' \
+    '	n, err := read()' \
+    '	// ruleid: go-test-sign-only-result' \
+    '	if err != nil || n <= 0 {' \
+    '		t.Errorf("got %d, %v", n, err)' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestExact(t *testing.T) {' \
+    '	n, err := read()' \
+    '	// ok: go-test-sign-only-result' \
+    '	if err != nil || n != 7 {' \
+    '		t.Fatalf("got %d, %v", n, err)' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestPid(t *testing.T) {' \
+    '	pid, err := read()' \
+    '	// ok: go-test-sign-only-result' \
+    '	if err != nil || pid <= 0 {' \
+    '		t.Fatalf("got %d, %v", pid, err)' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestChildPID(t *testing.T) {' \
+    '	childPID, err := read()' \
+    '	// ok: go-test-sign-only-result' \
+    '	if err != nil || childPID <= 0 {' \
+    '		t.Errorf("got %d, %v", childPID, err)' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestOnlyFlushed(t *testing.T) {' \
+    '	w := send()' \
+    '	// ruleid: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestOnlyFlushedError(t *testing.T) {' \
+    '	w := send()' \
+    '	// ruleid: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Error("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestOnlyErrAndFlushed(t *testing.T) {' \
+    '	w, err := trySend()' \
+    '	if err != nil {' \
+    '		t.Fatal(err)' \
+    '	}' \
+    '	// ruleid: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestAttemptedFatal(t *testing.T) {' \
+    '	w := send()' \
+    '	if w.writes != 1 {' \
+    '		t.Fatal("write not attempted")' \
+    '	}' \
+    '	// ok: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestAttemptedFatalf(t *testing.T) {' \
+    '	w := send()' \
+    '	if w.writes != 1 {' \
+    '		t.Fatalf("write not attempted")' \
+    '	}' \
+    '	// ok: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestAttemptedError(t *testing.T) {' \
+    '	w := send()' \
+    '	if w.writes != 1 {' \
+    '		t.Error("write not attempted")' \
+    '	}' \
+    '	// ok: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+  printf '%s\n' \
+    '' \
+    'func TestAttemptedErrorf(t *testing.T) {' \
+    '	w := send()' \
+    '	if w.writes != 1 {' \
+    '		t.Errorf("write not attempted")' \
+    '	}' \
+    '	// ok: go-test-negative-only-flush' \
+    '	if w.Flushed {' \
+    '		t.Fatal("flushed")' \
+    '	}' \
+    '}'
+} > "$plant/review-lessons-go.go"
 
 # semgrep skips a fixture without a rule file of the same name, and a rule
 # file without a fixture, so each must have its partner.

@@ -1,0 +1,133 @@
+---
+# Review lessons for Go: findings that reached review once, caught by the scan.
+# Fixture: .github/scripts/semgrep-selftest.sh plants one per rule file.
+rules:
+  - id: go-stream-headers-before-flusher-check
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: |
+                  $W.Header().Set($H, $V)
+                  ...
+                  $F, $OK := $W.(http.Flusher)
+                  ...
+                  if !$OK {
+                    ...
+                    return
+                  }
+              - metavariable-regex:
+                  metavariable: $H
+                  regex: ^"(?i:x-accel-buffering|transfer-encoding|connection|cache-control)"$
+          - pattern: |
+              $W.Header().Set("Content-Type", "text/event-stream")
+              ...
+              $F, $OK := $W.(http.Flusher)
+              ...
+              if !$OK {
+                ...
+                return
+              }
+          - pattern: |
+              setSSEHeaders($W)
+              ...
+              $F, $OK := $W.(http.Flusher)
+              ...
+              if !$OK {
+                ...
+                return
+              }
+    message: >-
+      stream headers are set before the http.Flusher check, so they ride along
+      on the error answer. fix: check http.Flusher first, then set them.
+    languages: [go]
+    severity: ERROR
+
+  - id: go-test-sign-only-result
+    patterns:
+      - pattern-either:
+          - pattern: |
+              if $ERR != nil || $GOT <= 0 {
+                ...
+                $T.Fatalf(...)
+                ...
+              }
+          - pattern: |
+              if $ERR != nil || $GOT <= 0 {
+                ...
+                $T.Errorf(...)
+                ...
+              }
+      # A process id has no expected value to compare with.
+      - metavariable-regex:
+          metavariable: $GOT
+          regex: ^(?!.*(?i:pid)$)
+    message: >-
+      only the sign of the result is checked, so a wrong positive value passes.
+      fix: compare with the exact expected value.
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+
+  - id: go-test-negative-only-flush
+    patterns:
+      - pattern: |
+          if $W.Flushed {
+            ...
+            $T.$FAIL(...)
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $FAIL
+          regex: ^(Fatal|Fatalf|Error|Errorf)$
+      # Only a check on the same writer proves the attempt; err != nil does not.
+      - pattern-not-inside: |
+          func $NAME(...) {
+            ...
+            if $W.$COUNT != $WANT {
+              ...
+              $U.Fatal(...)
+              ...
+            }
+            ...
+          }
+      - pattern-not-inside: |
+          func $NAME(...) {
+            ...
+            if $W.$COUNT != $WANT {
+              ...
+              $U.Fatalf(...)
+              ...
+            }
+            ...
+          }
+      - pattern-not-inside: |
+          func $NAME(...) {
+            ...
+            if $W.$COUNT != $WANT {
+              ...
+              $U.Error(...)
+              ...
+            }
+            ...
+          }
+      - pattern-not-inside: |
+          func $NAME(...) {
+            ...
+            if $W.$COUNT != $WANT {
+              ...
+              $U.Errorf(...)
+              ...
+            }
+            ...
+          }
+    message: >-
+      the test only asserts that nothing was flushed, which also holds when the
+      write was never attempted. fix: count the write attempts and assert the
+      count.
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"

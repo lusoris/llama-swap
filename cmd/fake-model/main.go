@@ -217,15 +217,15 @@ func handleNonStreaming(w http.ResponseWriter, ctx context.Context, tokens int, 
 }
 
 func handleStreaming(w http.ResponseWriter, ctx context.Context, tokens int, tps float64) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 
 	// Send role delta first
 	if err := sendRoleChunk(w); err != nil {
