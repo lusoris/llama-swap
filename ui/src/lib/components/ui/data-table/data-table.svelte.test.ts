@@ -132,6 +132,29 @@ describe("createSvelteTable", () => {
     ]);
   });
 
+  it("tracks sorting that the table holds itself", async () => {
+    let seen: unknown[] = [];
+    const table = createSvelteTable({
+      features: activityTableFeatures,
+      columns,
+      data: [
+        { name: "a", count: 1 },
+        { name: "b", count: 2 },
+      ],
+    });
+    cleanup = $effect.root(() => {
+      $effect(() => {
+        seen = table.getRowModel().rows.map((row) => row.original.name);
+      });
+    });
+    await flush();
+    expect(seen).toEqual(["a", "b"]);
+
+    table.getColumn("count")?.toggleSorting(true);
+    await flush();
+    expect(seen).toEqual(["b", "a"]);
+  });
+
   it("shows replaced data after a flush", async () => {
     const view = await mount();
 

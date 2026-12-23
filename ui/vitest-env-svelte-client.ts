@@ -6,6 +6,6 @@ export default {
   name: "svelte-client",
   viteEnvironment: "client",
   setup() {
-    return { teardown() {} };
+    return { teardown: () => undefined };
   },
 };
