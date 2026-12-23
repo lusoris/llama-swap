@@ -400,7 +400,7 @@ func TestStore_CacheTTLOverflow(t *testing.T) {
 
 	var ttlSeconds int64
 	require.NoError(t, st.db.QueryRowContext(ctx, `SELECT ttl_seconds FROM cache WHERE key = 'overflow'`).Scan(&ttlSeconds))
-	assert.Positive(t, ttlSeconds, "never negative ttl")
+	assert.Equal(t, int64(9_223_372_037), ttlSeconds, "the largest TTL rounds up to whole seconds")
 
 	now = func() time.Time { return time.Unix(base+1_000_000, 0) }
 	got, found, err := cache.Get(ctx, "overflow")

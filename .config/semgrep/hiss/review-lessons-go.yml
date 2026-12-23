@@ -1,0 +1,275 @@
+# Review lessons for Go: findings that reached review once, caught by the scan.
+# Fixture: .github/scripts/semgrep-selftest.sh plants one per rule file.
+rules:
+  - id: go-stream-headers-before-flusher-check
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: |
+                      $W.Header().$SET($...ARGS)
+                      ...
+                      $F, $OK := $CHECK
+                      ...
+                      if !$OK {
+                        ...
+                        return
+                      }
+                  - pattern: |
+                      $HDR := $W.Header()
+                      ...
+                      $HDR.$SET($...ARGS)
+                      ...
+                      $F, $OK := $CHECK
+                      ...
+                      if !$OK {
+                        ...
+                        return
+                      }
+              - metavariable-regex:
+                  metavariable: $SET
+                  regex: ^(Set|Add)$
+              # Name and value are matched as one text: the first two headers
+              # only make sense on a stream, the others only count with the
+              # stream's value, so no-store, close and text/plain are left alone.
+              - metavariable-regex:
+                  metavariable: $...ARGS
+                  regex: ^"(?i:(x-accel-buffering|transfer-encoding)"|connection",\s*"keep-alive\b|cache-control",\s*"no-cache\b|content-type",\s*"text/event-stream\b)
+          - pattern: |
+              setSSEHeaders($W)
+              ...
+              $F, $OK := $CHECK
+              ...
+              if !$OK {
+                ...
+                return
+              }
+      # The check is the type assertion, or the helper that looks through the
+      # access-log wrapper.
+      - metavariable-regex:
+          metavariable: $CHECK
+          regex: ^(.*\.\(http\.Flusher\)|streamFlusher\(.*\))$
+    message: >-
+      stream headers are set before the http.Flusher check, so they ride along
+      on the error answer. fix: check http.Flusher first, then set them.
+    languages: [go]
+    severity: ERROR
+
+  - id: go-test-sign-only-result
+    patterns:
+      - pattern-either:
+          - patterns:
+              # "n < 1" is left alone: here it states a wanted minimum, such as a line
+              # number or "at least one entry".
+              - pattern: |
+                  if <... $GOT <= $ZERO ...> {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+              # Also a converted zero, such as int64(0): testify needs equal types.
+              - metavariable-regex:
+                  metavariable: $ZERO
+                  regex: ^([A-Za-z_][\w.]*\()?0(\.0+)?\)?$
+              # An exact comparison in the same test already rejects wrong values.
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if <... $GOT != $WANT ...> {
+                      ...
+                    }
+                    ...
+                  }
+              # A process id has no expected value to compare with.
+              - metavariable-regex:
+                  metavariable: $GOT
+                  regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.Positive($T, $GOT, ...)
+                  - pattern: $A.Positivef($T, $GOT, ...)
+                  - patterns:
+                      - pattern-either:
+                          - pattern: $A.Greater($T, $GOT, $ZERO, ...)
+                          - pattern: $A.Greaterf($T, $GOT, $ZERO, ...)
+                      - metavariable-regex:
+                          metavariable: $ZERO
+                          regex: ^([A-Za-z_][\w.]*\()?0(\.0+)?\)?$
+              - metavariable-regex:
+                  metavariable: $A
+                  regex: ^(assert|require)$
+              - metavariable-regex:
+                  metavariable: $GOT
+                  regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
+    message: >-
+      only the sign of the result is checked, so a wrong positive value passes.
+      fix: compare with the exact expected value.
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+
+  - id: go-test-negative-only-flush
+    patterns:
+      - pattern-either:
+          # Only the write count of the same writer proves the attempt; a
+          # status check or err != nil does not. The methods are listed
+          # because semgrep cannot constrain a metavariable inside
+          # pattern-not-inside.
+          - patterns:
+              # Here, not above, so that $W names the same writer below.
+              - pattern: |
+                  if $W.Flushed {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fatal(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fatalf(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Error(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Errorf(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.Fail(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                      $U.FailNow(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes == 0 {
+                      ...
+                      $U.$FATAL(...)
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, $WANT, $W.writes, ...)
+                    ...
+                  }
+          # A count of zero proves the opposite: nothing was written.
+          - patterns:
+              - pattern-either:
+                  - patterns:
+                      - pattern: |
+                          if $W.Flushed {
+                            ...
+                            $T.$FAIL(...)
+                            ...
+                          }
+                      - metavariable-regex:
+                          metavariable: $FAIL
+                          regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+                  - pattern: $A.False($T, $W.Flushed, ...)
+                  - pattern: $A.Falsef($T, $W.Flushed, ...)
+              - pattern-either:
+                  - pattern-inside: |
+                      func $NAME(...) {
+                        ...
+                        if $W.writes != 0 {
+                          ...
+                        }
+                        ...
+                      }
+                  - pattern-inside: |
+                      func $NAME(...) {
+                        ...
+                        $B.Equal($U, 0, $W.writes, ...)
+                        ...
+                      }
+          # The uncounted flush check, spelled with testify.
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.False($T, $W.Flushed, ...)
+                  - pattern: $A.Falsef($T, $W.Flushed, ...)
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, $WANT, $W.writes, ...)
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes == 0 {
+                      ...
+                    }
+                    ...
+                  }
+    message: >-
+      the test only asserts that nothing was flushed, which also holds when the
+      write was never attempted. fix: count the attempts in a writes field of
+      the test writer and assert the count.
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"

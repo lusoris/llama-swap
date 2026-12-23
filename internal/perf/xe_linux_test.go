@@ -171,7 +171,7 @@ func TestPerf_ReadSysfs_RealXeDevice(t *testing.T) {
 	require.NotEmpty(t, stats)
 	for _, s := range stats {
 		t.Logf("xe device %d %s %s: used %d MiB of %d MiB", s.ID, s.UUID, s.Name, s.MemUsedMB, s.MemTotalMB)
-		assert.Positive(t, s.MemTotalMB)
+		assert.Positive(t, s.MemTotalMB) // nosemgrep: go-test-sign-only-result -- memory of the machine running the test, no expected value
 		assert.LessOrEqual(t, s.MemUsedMB, s.MemTotalMB)
 	}
 }
