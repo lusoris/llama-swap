@@ -37,7 +37,7 @@
     "yaml": "^2.9.0"
   },
   "dependencies": {
-    "@tanstack/table-core": "^8.21.3",
+    "@tanstack/table-core": "^9.0.0",
     "chart.js": "4.6.3",
     "highlight.js": "^11.11.1",
     "katex": "^0.19.0",
@@ -47,7 +47,7 @@
     "remark-math": "^6.0.0",
     "remark-parse": "^11.0.0",
     "remark-rehype": "^11.1.2",
-    "svelte-spa-router": "^4.0.1",
+    "svelte-spa-router": "^5.0.0",
     "unified": "^11.0.5",
     "unist-util-visit": "^5.1.0"
   },

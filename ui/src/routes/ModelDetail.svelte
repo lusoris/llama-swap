@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { params } from "svelte-spa-router";
   import { models } from "../stores/api";
   import { loadingMessage, loadingPercent, statusDotColor } from "../stores/modelLoad";
   import type { Model } from "../lib/types";
@@ -14,7 +13,10 @@
   import { modelServerPath } from "../lib/modelUtils";
   import { formatAbsoluteTime, formatUptime } from "../lib/format";
 
-  let modelId = $derived($params?.id ?? "");
+  // The router passes the matched route parameters as a prop.
+  let { params }: { params?: { id?: string | null } } = $props();
+
+  let modelId = $derived(params?.id ?? "");
 
   // Resolve the route param to a model record by ID, falling back to an
   // alias match so links to alias targets (e.g. selector targets) resolve.

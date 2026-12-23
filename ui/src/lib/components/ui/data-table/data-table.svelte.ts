@@ -1,20 +1,60 @@
 import {
 	type RowData,
+	type Table,
+	type TableFeatures,
 	type TableOptions,
-	type TableOptionsResolved,
-	type TableState,
-	type Updater,
-	createTable,
+	constructTable,
 } from "@tanstack/table-core";
+import type { TableReactivityBindings } from "@tanstack/table-core/reactivity";
+import { untrack } from "svelte";
+
+function unsupported(): never {
+	throw new Error("createSvelteTable: atom subscriptions are not supported");
+}
+
+function isUpdater<T>(next: T | ((previous: T) => T)): next is (previous: T) => T {
+	return typeof next === "function";
+}
+
+/**
+ * table-core reactivity backed by runes. Values live in `$state.raw` and derived
+ * atoms recompute on every read, so any table API read inside a template,
+ * `$derived` or `$effect` depends on exactly the runes it touched.
+ */
+function runeReactivity(): TableReactivityBindings {
+	return {
+		createOptionsStore: true,
+		wrapExternalAtoms: false,
+		addSubscription: unsupported,
+		createWritableAtom: <T>(initialValue: T) => {
+			let value = $state.raw(initialValue);
+			return {
+				get: () => value,
+				set: (next: T | ((previous: T) => T)) => {
+					value = isUpdater(next) ? next(untrack(() => value)) : next;
+				},
+				subscribe: unsupported,
+			};
+		},
+		createReadonlyAtom: <T>(fn: () => T) => ({ get: fn, subscribe: unsupported }),
+		untrack,
+		batch: (fn) => fn(),
+		schedule: (fn) => queueMicrotask(fn),
+	};
+}
 
 /**
  * Creates a reactive TanStack table object for Svelte.
- * @param options Table options to create the table with.
- * @returns A reactive table object.
+ *
+ * Getters on `options` (such as `data`, `columns` and the slices in `state`) are
+ * kept as getters, so the table reads their current value on every access.
+ *
+ * @param options Table options, including the registered `features`.
+ * @returns A table whose API reads are tracked by Svelte.
  * @example
  * ```svelte
  * <script>
- *   const table = createSvelteTable({ ... })
+ *   const table = createSvelteTable({ features, columns, get data() { return data } })
  * </script>
  *
  * <table>
@@ -23,120 +63,30 @@ import {
  *       <tr>
  *         {#each headerGroup.headers as header}
  *           <th colspan={header.colSpan}>
- *         	   <FlexRender content={header.column.columnDef.header} context={header.getContext()} />
- *         	 </th>
+ *             <FlexRender content={header.column.columnDef.header} context={header.getContext()} />
+ *           </th>
  *         {/each}
  *       </tr>
  *     {/each}
  *   </thead>
- * 	 <!-- ... -->
+ *   <!-- ... -->
  * </table>
  * ```
  */
-export function createSvelteTable<TData extends RowData>(options: TableOptions<TData>) {
-	const resolvedOptions: TableOptionsResolved<TData> = mergeObjects(
-		{
-			state: {},
-			onStateChange() {},
-			renderFallbackValue: null,
-			mergeOptions: (
-				defaultOptions: TableOptions<TData>,
-				options: Partial<TableOptions<TData>>
-			) => {
-				return mergeObjects(defaultOptions, options);
-			},
-		},
-		options
-	);
-
-	const table = createTable(resolvedOptions);
-	let state = $state<TableState>(table.initialState);
-
-	function updateOptions() {
-		table.setOptions(() => {
-			return mergeObjects(resolvedOptions, options, {
-				state: mergeObjects(state, options.state || {}),
-
-				onStateChange: (updater: Updater<TableState>) => {
-					if (updater instanceof Function) state = updater(state);
-					else state = mergeObjects(state, updater);
-
-					options.onStateChange?.(updater);
-				},
-			});
-		});
-	}
-
-	updateOptions();
-
-	$effect.pre(() => {
-		updateOptions();
+export function createSvelteTable<TFeatures extends TableFeatures, TData extends RowData>(
+	options: TableOptions<TFeatures, TData>
+): Table<TFeatures, TData> {
+	const table = constructTable<TFeatures, TData>({
+		...options,
+		features: { ...options.features, coreReactivityFeature: runeReactivity() },
+		// Copies property descriptors: the default merge spreads the options,
+		// which would freeze every getter at its first value.
+		mergeOptions: (current, next) =>
+			Object.defineProperties({ ...current }, Object.getOwnPropertyDescriptors(next)),
 	});
 
+	// constructTable copies option values once; put the caller's getters back.
+	table.setOptions(() => options);
+
 	return table;
-}
-
-type MaybeThunk<T extends object> = T | (() => T | null | undefined);
-type Intersection<T extends readonly unknown[]> = (T extends [infer H, ...infer R]
-	? H & Intersection<R>
-	: unknown) & {};
-
-/**
- * Lazily merges several objects (or thunks) while preserving
- * getter semantics from every source.
- *
- * Proxy-based to avoid known WebKit recursion issue.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function mergeObjects<Sources extends readonly MaybeThunk<any>[]>(
-	...sources: Sources
-): Intersection<{ [K in keyof Sources]: Sources[K] }> {
-	const resolve = <T extends object>(src: MaybeThunk<T>): T | undefined =>
-		typeof src === "function" ? (src() ?? undefined) : src;
-
-	const findSourceWithKey = (key: PropertyKey) => {
-		for (let i = sources.length - 1; i >= 0; i--) {
-			const obj = resolve(sources[i]);
-			if (obj && key in obj) return obj;
-		}
-		return undefined;
-	};
-
-	return new Proxy(Object.create(null), {
-		get(_, key) {
-			const src = findSourceWithKey(key);
-
-			return src?.[key as never];
-		},
-
-		has(_, key) {
-			return !!findSourceWithKey(key);
-		},
-
-		ownKeys(): (string | symbol)[] {
-			// eslint-disable-next-line svelte/prefer-svelte-reactivity
-			const all = new Set<string | symbol>();
-			for (const s of sources) {
-				const obj = resolve(s);
-				if (obj) {
-					for (const k of Reflect.ownKeys(obj) as (string | symbol)[]) {
-						all.add(k);
-					}
-				}
-			}
-			return [...all];
-		},
-
-		getOwnPropertyDescriptor(_, key) {
-			const src = findSourceWithKey(key);
-			if (!src) return undefined;
-			return {
-				configurable: true,
-				enumerable: true,
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				value: (src as any)[key],
-				writable: true,
-			};
-		},
-	}) as Intersection<{ [K in keyof Sources]: Sources[K] }>;
 }

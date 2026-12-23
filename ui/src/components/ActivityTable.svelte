@@ -7,9 +7,7 @@
   import {
     type ColumnDef,
     type SortingState,
-    type VisibilityState,
-    getCoreRowModel,
-    getSortedRowModel,
+    type ColumnVisibilityState,
   } from "@tanstack/table-core";
   import {
     FlexRender,
@@ -36,6 +34,7 @@
     ListFilter,
     X,
   } from "@lucide/svelte";
+  import { activityTableFeatures } from "./activity-table/tableFeatures";
   import FilterDrawer from "./activity-table/FilterDrawer.svelte";
   import { activeFilterCount, type ActivityFilters } from "../lib/activityFilters";
   import HeaderLabel from "./activity-table/HeaderLabel.svelte";
@@ -140,19 +139,19 @@
   );
 
   let defaultVisibility = $derived.by(() => {
-    const v: VisibilityState = {};
+    const v: ColumnVisibilityState = {};
     for (const c of columnMeta) v[c.id] = c.defaultVisible;
     return v;
   });
 
   // svelte-ignore state_referenced_locally
-  const storedVisibility = persistentStore<VisibilityState>(
+  const storedVisibility = persistentStore<ColumnVisibilityState>(
     `${storagePrefix}-columns`,
     {}
   );
 
   // svelte-ignore state_referenced_locally
-  let columnVisibility = $state<VisibilityState>(
+  let columnVisibility = $state<ColumnVisibilityState>(
     Object.keys($storedVisibility).length > 0 ? $storedVisibility : defaultVisibility
   );
 
@@ -207,18 +206,18 @@
     Object.fromEntries(inflightColumnMeta.map((column) => [column.id, column.label])) as Record<string, string>
   );
   let inflightDefaultVisibility = $derived.by(() => {
-    const visibility: VisibilityState = {};
+    const visibility: ColumnVisibilityState = {};
     for (const column of inflightColumnMeta) visibility[column.id] = column.defaultVisible;
     return visibility;
   });
 
   // svelte-ignore state_referenced_locally
-  const storedInflightVisibility = persistentStore<VisibilityState>(
+  const storedInflightVisibility = persistentStore<ColumnVisibilityState>(
     `${storagePrefix}-inflight-columns`,
     {}
   );
   // svelte-ignore state_referenced_locally
-  let inflightColumnVisibility = $state<VisibilityState>(
+  let inflightColumnVisibility = $state<ColumnVisibilityState>(
     Object.keys($storedInflightVisibility).length > 0
       ? $storedInflightVisibility
       : inflightDefaultVisibility
@@ -337,8 +336,10 @@
     }
   }
 
-  function buildIdentityColumns(withModel: boolean, withSource: boolean): ColumnDef<ActivityLogEntry>[] {
-    const cols: ColumnDef<ActivityLogEntry>[] = [
+  type ActivityColumn = ColumnDef<typeof activityTableFeatures, ActivityLogEntry>;
+
+  function buildIdentityColumns(withModel: boolean, withSource: boolean): ActivityColumn[] {
+    const cols: ActivityColumn[] = [
       {
         id: "id",
         accessorKey: "id",
@@ -375,7 +376,7 @@
     return cols;
   }
 
-  function buildRequestAndTokenColumns(): ColumnDef<ActivityLogEntry>[] {
+  function buildRequestAndTokenColumns(): ActivityColumn[] {
     return [
       {
         id: "req_path",
@@ -426,7 +427,7 @@
     ];
   }
 
-  function buildTimingAndActionColumns(): ColumnDef<ActivityLogEntry>[] {
+  function buildTimingAndActionColumns(): ActivityColumn[] {
     return [
       {
         id: "prompt_speed",
@@ -467,7 +468,7 @@
     ];
   }
 
-  function buildColumns(withModel: boolean, withSource: boolean): ColumnDef<ActivityLogEntry>[] {
+  function buildColumns(withModel: boolean, withSource: boolean): ActivityColumn[] {
     return [
       ...buildIdentityColumns(withModel, withSource),
       ...buildRequestAndTokenColumns(),
@@ -478,6 +479,7 @@
   let columns = $derived(buildColumns(showModelColumn, showSourceColumn));
 
   const table = createSvelteTable({
+    features: activityTableFeatures,
     get data() {
       return metrics;
     },
@@ -516,8 +518,6 @@
         typeof updater === "function" ? updater(columnVisibility) : updater;
       storedVisibility.set(columnVisibility);
     },
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
   });
 
   // Precomputed (rather than filtered inline in the template) because the
