@@ -714,6 +714,92 @@ func TestSomeWriteElsewhere(t *testing.T) {
 		t.Fatal("flushed")
 	}
 }
+
+func TestTestifySign(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	assert.Positive(t, n)
+	// ruleid: go-test-sign-only-result
+	require.Positivef(t, n, "n")
+	// ruleid: go-test-sign-only-result
+	assert.Greater(t, n, 0, "msg")
+	// ruleid: go-test-sign-only-result
+	require.Greaterf(t, n, 0, "n")
+	// ok: go-test-sign-only-result
+	assert.Greater(t, n, 6)
+	// ok: go-test-sign-only-result
+	assert.GreaterOrEqual(t, n, 1)
+	// ok: go-test-sign-only-result
+	assert.Positive(t, cmd.Process.Pid)
+	// ok: go-test-sign-only-result
+	stats.Positive(t, n)
+}
+
+func TestTestifyFlushOnly(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+	// ruleid: go-test-negative-only-flush
+	require.Falsef(t, w.Flushed, "f")
+	// ok: go-test-negative-only-flush
+	assert.False(t, w.Closed)
+}
+
+func TestTestifyFlushCounted(t *testing.T) {
+	w := send()
+	require.Equal(t, 1, w.writes)
+	// ok: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+	// ok: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestTestifyFlushIfCounted(t *testing.T) {
+	w := send()
+	if w.writes != 1 {
+		t.Fatal("writes")
+	}
+	// ok: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+}
+
+func TestTestifyFlushSomeWrite(t *testing.T) {
+	w := send()
+	if w.writes == 0 {
+		t.Fatal("writes")
+	}
+	// ok: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+}
+
+func TestTestifyFlushOtherCounted(t *testing.T) {
+	w, other := sendBoth()
+	require.Equal(t, 1, other.writes)
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+}
+
+func TestTestifyFlushZeroCount(t *testing.T) {
+	w := send()
+	require.Equal(t, 0, w.writes)
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestTestifyFlushIfZeroCount(t *testing.T) {
+	w := send()
+	if w.writes != 0 {
+		t.Fatal("writes")
+	}
+	// ruleid: go-test-negative-only-flush
+	assert.False(t, w.Flushed)
+}
 GO
 } > "$plant/review-lessons-go.go"
 

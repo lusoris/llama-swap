@@ -187,7 +187,7 @@ func TestRouter_Placement_On_PlacesAndSetsEnv(t *testing.T) {
 	ev := swap(t, b, "m")
 	require.NoError(t, ev.Err)
 	assert.Equal(t, [][]string{{"CUDA_VISIBLE_DEVICES=GPU-aaaa"}}, m.consumedStartEnvs())
-	assert.Positive(t, probe.calls.Load())
+	assert.GreaterOrEqual(t, probe.calls.Load(), int32(2), "one reading places the model, a later one measures it")
 }
 
 func TestRouter_Placement_ProbeErrorFailsClosed(t *testing.T) {

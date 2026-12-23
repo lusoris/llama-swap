@@ -57,30 +57,44 @@ rules:
 
   - id: go-test-sign-only-result
     patterns:
-      # "n < 1" is left alone: here it states a wanted minimum, such as a line
-      # number or "at least one entry".
-      - pattern: |
-          if <... $GOT <= 0 ...> {
-            ...
-            $T.$FAIL(...)
-            ...
-          }
-      - metavariable-regex:
-          metavariable: $FAIL
-          regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
-      # An exact comparison in the same test already rejects wrong values.
-      - pattern-not-inside: |
-          func $NAME(...) {
-            ...
-            if <... $GOT != $WANT ...> {
-              ...
-            }
-            ...
-          }
-      # A process id has no expected value to compare with.
-      - metavariable-regex:
-          metavariable: $GOT
-          regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
+      - pattern-either:
+          - patterns:
+              # "n < 1" is left alone: here it states a wanted minimum, such as a line
+              # number or "at least one entry".
+              - pattern: |
+                  if <... $GOT <= 0 ...> {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+              # An exact comparison in the same test already rejects wrong values.
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if <... $GOT != $WANT ...> {
+                      ...
+                    }
+                    ...
+                  }
+              # A process id has no expected value to compare with.
+              - metavariable-regex:
+                  metavariable: $GOT
+                  regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.Positive($T, $GOT, ...)
+                  - pattern: $A.Positivef($T, $GOT, ...)
+                  - pattern: $A.Greater($T, $GOT, 0, ...)
+                  - pattern: $A.Greaterf($T, $GOT, 0, ...)
+              - metavariable-regex:
+                  metavariable: $A
+                  regex: ^(assert|require)$
+              - metavariable-regex:
+                  metavariable: $GOT
+                  regex: ^(?!(.*\.)?((?i:pid)|(?i:process_?id)|.*[a-z0-9_](PID|Pid|ProcessID|ProcessId|_pid))$)
     message: >-
       only the sign of the result is checked, so a wrong positive value passes.
       fix: compare with the exact expected value.
@@ -92,9 +106,6 @@ rules:
 
   - id: go-test-negative-only-flush
     patterns:
-      - metavariable-regex:
-          metavariable: $FAIL
-          regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
       - pattern-either:
           # Only the write count of the same writer proves the attempt; a
           # status check or err != nil does not. The methods are listed
@@ -108,6 +119,9 @@ rules:
                     $T.$FAIL(...)
                     ...
                   }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
               - pattern-not-inside: |
                   func $NAME(...) {
                     ...
@@ -178,6 +192,12 @@ rules:
                     }
                     ...
                   }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, $WANT, $W.writes, ...)
+                    ...
+                  }
           # A count of zero proves the opposite: nothing was written.
           - patterns:
               - pattern: |
@@ -186,6 +206,74 @@ rules:
                     $T.$FAIL(...)
                     ...
                   }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+              - pattern-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != 0 {
+                      ...
+                    }
+                    ...
+                  }
+          - patterns:
+              - pattern: |
+                  if $W.Flushed {
+                    ...
+                    $T.$FAIL(...)
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $FAIL
+                  regex: ^(Fatal|Fatalf|Error|Errorf|Fail|FailNow)$
+              - pattern-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, 0, $W.writes, ...)
+                    ...
+                  }
+          # The same, spelled with testify.
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.False($T, $W.Flushed, ...)
+                  - pattern: $A.Falsef($T, $W.Flushed, ...)
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, $WANT, $W.writes, ...)
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes != $WANT {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func $NAME(...) {
+                    ...
+                    if $W.writes == 0 {
+                      ...
+                    }
+                    ...
+                  }
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.False($T, $W.Flushed, ...)
+                  - pattern: $A.Falsef($T, $W.Flushed, ...)
+              - pattern-inside: |
+                  func $NAME(...) {
+                    ...
+                    $B.Equal($U, 0, $W.writes, ...)
+                    ...
+                  }
+          - patterns:
+              - pattern-either:
+                  - pattern: $A.False($T, $W.Flushed, ...)
+                  - pattern: $A.Falsef($T, $W.Flushed, ...)
               - pattern-inside: |
                   func $NAME(...) {
                     ...

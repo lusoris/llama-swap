@@ -495,7 +495,7 @@ func TestReadSysStats(t *testing.T) {
 
 	assert.False(t, s.Timestamp.IsZero())
 	assert.NotEmpty(t, s.CpuUtilPerCore)
-	assert.Greater(t, s.MemTotalMB, 0)
+	assert.Greater(t, s.MemTotalMB, 0) // nosemgrep: go-test-sign-only-result -- memory of the machine running the test, no expected value
 }
 
 func TestCurrent_ConcurrentAccess(t *testing.T) {
