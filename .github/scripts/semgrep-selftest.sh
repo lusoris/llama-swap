@@ -356,6 +356,162 @@ printf '%s\n' \
     '		t.Fatal("flushed")' \
     '	}' \
     '}'
+  cat <<'GO'
+
+func noStoreFirst(w http.ResponseWriter) {
+	// ok: go-stream-headers-before-flusher-check
+	w.Header().Set("Cache-Control", "no-store")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func aliasFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func aliasPlain(w http.ResponseWriter) {
+	// ok: go-stream-headers-before-flusher-check
+	h := w.Header()
+	h.Set("Content-Type", "text/plain")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func addFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	w.Header().Add("X-Accel-Buffering", "no")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func charsetFirst(w http.ResponseWriter) {
+	// ruleid: go-stream-headers-before-flusher-check
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	f, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	f.Flush()
+}
+
+func TestBareSignFatal(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.Fatal("sign")
+	}
+}
+
+func TestBareSignFatalf(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.Fatalf("got %d", n)
+	}
+}
+
+func TestBareSignError(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.Error("sign")
+	}
+}
+
+func TestBareSignErrorf(t *testing.T) {
+	n := count()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 {
+		t.Errorf("got %d", n)
+	}
+}
+
+func TestErrSignFatal(t *testing.T) {
+	n, err := read()
+	// ruleid: go-test-sign-only-result
+	if err != nil || n <= 0 {
+		t.Fatal("sign")
+	}
+}
+
+func TestSignFirst(t *testing.T) {
+	n, err := read()
+	// ruleid: go-test-sign-only-result
+	if n <= 0 || err != nil {
+		t.Fatal("sign")
+	}
+}
+
+func TestSignField(t *testing.T) {
+	r := result()
+	// ruleid: go-test-sign-only-result
+	if r.TTLMs <= 0 {
+		t.Errorf("ttl %d", r.TTLMs)
+	}
+}
+
+func TestBarePid(t *testing.T) {
+	pid := start()
+	// ok: go-test-sign-only-result
+	if pid <= 0 {
+		t.Fatal("no process")
+	}
+}
+
+func TestFlushedFatalf(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatalf("flushed %v", w)
+	}
+}
+
+func TestFlushedErrorf(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Errorf("flushed %v", w)
+	}
+}
+
+func TestCodeThenFlushed(t *testing.T) {
+	w := send()
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+}
+
+func TestFlushedThenCode(t *testing.T) {
+	w := send()
+	// ruleid: go-test-negative-only-flush
+	if w.Flushed {
+		t.Fatal("flushed")
+	}
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+}
+GO
 } > "$plant/review-lessons-go.go"
 
 # semgrep skips a fixture without a rule file of the same name, and a rule
@@ -374,3 +530,38 @@ done
 [[ "$unpaired" -eq 0 ]] || exit 1
 
 semgrep scan --test --metrics=off --disable-version-check "$plant"
+
+# `--test` ignores each rule's paths filter, so scan one planted defect under
+# both kinds of name: the test rules must report it in *_test.go and only there.
+scope="$plant/scope"
+mkdir "$scope"
+printf '%s\n' \
+  'package hiss' '' 'import "testing"' '' \
+  'func TestScope(t *testing.T) {' \
+  '	w := send()' \
+  '	if w.count <= 0 {' '		t.Fatal("sign")' '	}' \
+  '	if w.Flushed {' '		t.Fatal("flushed")' '	}' '}' \
+  | tee "$scope/plant_test.go" > "$scope/plant.go"
+# The repository's own ignore list: semgrep's default one skips *_test.go.
+cp .semgrepignore "$scope/"
+(cd "$scope" && semgrep scan --config "$plant/review-lessons-go.yml" --json --quiet \
+  --metrics=off --disable-version-check .) > "$plant/scope.json"
+python3 - "$plant/scope.json" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    report = json.load(handle)
+got = sorted(
+    (os.path.basename(item["path"]), item["check_id"].rsplit(".", 1)[-1])
+    for item in report["results"]
+)
+want = [
+    ("plant_test.go", "go-test-negative-only-flush"),
+    ("plant_test.go", "go-test-sign-only-result"),
+]
+if report["errors"] or got != want:
+    sys.exit(f"path filter: got {got}, want {want}, errors {report['errors']}")
+print("path filter: test rules report *_test.go only")
+PY

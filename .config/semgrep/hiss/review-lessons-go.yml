@@ -1,4 +1,3 @@
----
 # Review lessons for Go: findings that reached review once, caught by the scan.
 # Fixture: .github/scripts/semgrep-selftest.sh plants one per rule file.
 rules:
@@ -6,27 +5,36 @@ rules:
     patterns:
       - pattern-either:
           - patterns:
-              - pattern: |
-                  $W.Header().Set($H, $V)
-                  ...
-                  $F, $OK := $W.(http.Flusher)
-                  ...
-                  if !$OK {
-                    ...
-                    return
-                  }
+              - pattern-either:
+                  - pattern: |
+                      $W.Header().$SET($...ARGS)
+                      ...
+                      $F, $OK := $W.(http.Flusher)
+                      ...
+                      if !$OK {
+                        ...
+                        return
+                      }
+                  - pattern: |
+                      $HDR := $W.Header()
+                      ...
+                      $HDR.$SET($...ARGS)
+                      ...
+                      $F, $OK := $W.(http.Flusher)
+                      ...
+                      if !$OK {
+                        ...
+                        return
+                      }
               - metavariable-regex:
-                  metavariable: $H
-                  regex: ^"(?i:x-accel-buffering|transfer-encoding|connection|cache-control)"$
-          - pattern: |
-              $W.Header().Set("Content-Type", "text/event-stream")
-              ...
-              $F, $OK := $W.(http.Flusher)
-              ...
-              if !$OK {
-                ...
-                return
-              }
+                  metavariable: $SET
+                  regex: ^(Set|Add)$
+              # Name and value are matched as one text: the first three headers
+              # only make sense on a stream, the other two only count with the
+              # stream's value, so no-store and text/plain are left alone.
+              - metavariable-regex:
+                  metavariable: $...ARGS
+                  regex: ^"(?i:(x-accel-buffering|transfer-encoding|connection)"|cache-control",\s*"no-cache\b|content-type",\s*"text/event-stream\b)
           - pattern: |
               setSSEHeaders($W)
               ...
@@ -44,19 +52,15 @@ rules:
 
   - id: go-test-sign-only-result
     patterns:
-      - pattern-either:
-          - pattern: |
-              if $ERR != nil || $GOT <= 0 {
-                ...
-                $T.Fatalf(...)
-                ...
-              }
-          - pattern: |
-              if $ERR != nil || $GOT <= 0 {
-                ...
-                $T.Errorf(...)
-                ...
-              }
+      - pattern: |
+          if <... $GOT <= 0 ...> {
+            ...
+            $T.$FAIL(...)
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $FAIL
+          regex: ^(Fatal|Fatalf|Error|Errorf)$
       # A process id has no expected value to compare with.
       - metavariable-regex:
           metavariable: $GOT
@@ -81,11 +85,13 @@ rules:
       - metavariable-regex:
           metavariable: $FAIL
           regex: ^(Fatal|Fatalf|Error|Errorf)$
-      # Only a check on the same writer proves the attempt; err != nil does not.
+      # Only the write count of the same writer proves the attempt; a status
+      # check or err != nil does not. The field is named, not matched, because
+      # semgrep cannot constrain a metavariable inside pattern-not-inside.
       - pattern-not-inside: |
           func $NAME(...) {
             ...
-            if $W.$COUNT != $WANT {
+            if $W.writes != $WANT {
               ...
               $U.Fatal(...)
               ...
@@ -95,7 +101,7 @@ rules:
       - pattern-not-inside: |
           func $NAME(...) {
             ...
-            if $W.$COUNT != $WANT {
+            if $W.writes != $WANT {
               ...
               $U.Fatalf(...)
               ...
@@ -105,7 +111,7 @@ rules:
       - pattern-not-inside: |
           func $NAME(...) {
             ...
-            if $W.$COUNT != $WANT {
+            if $W.writes != $WANT {
               ...
               $U.Error(...)
               ...
@@ -115,7 +121,7 @@ rules:
       - pattern-not-inside: |
           func $NAME(...) {
             ...
-            if $W.$COUNT != $WANT {
+            if $W.writes != $WANT {
               ...
               $U.Errorf(...)
               ...
@@ -124,8 +130,8 @@ rules:
           }
     message: >-
       the test only asserts that nothing was flushed, which also holds when the
-      write was never attempted. fix: count the write attempts and assert the
-      count.
+      write was never attempted. fix: count the attempts in a writes field of
+      the test writer and assert the count.
     languages: [go]
     severity: ERROR
     paths:
