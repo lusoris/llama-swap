@@ -56,35 +56,51 @@ func TestServer_DecompressBody(t *testing.T) {
 	}
 }
 
+// packZeros returns size zero bytes compressed with encoding.
+func packZeros(t *testing.T, encoding string, size int) []byte {
+	t.Helper()
+	var packed bytes.Buffer
+	var w io.WriteCloser = gzip.NewWriter(&packed)
+	if encoding == "deflate" {
+		fw, err := flate.NewWriter(&packed, flate.BestCompression)
+		if err != nil {
+			t.Fatalf("flate.NewWriter: %v", err)
+		}
+		w = fw
+	}
+	if _, err := w.Write(make([]byte, size)); err != nil {
+		t.Fatalf("write %s body: %v", encoding, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close %s body: %v", encoding, err)
+	}
+	return packed.Bytes()
+}
+
 func TestServer_DecompressBodyLimit(t *testing.T) {
 	const limit = 1 << 10
-	encoders := map[string]func(io.Writer) io.WriteCloser{
-		"gzip": func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) },
-		"deflate": func(w io.Writer) io.WriteCloser {
-			fw, _ := flate.NewWriter(w, flate.BestCompression)
-			return fw
-		},
+	cases := []struct {
+		encoding string
+		size     int
+		fits     bool
+	}{
+		{"gzip", limit, true},
+		{"gzip", limit + 1, false},
+		{"gzip", 100 * limit, false},
+		{"deflate", limit, true},
+		{"deflate", limit + 1, false},
+		{"deflate", 100 * limit, false},
 	}
-	for encoding, newWriter := range encoders {
-		for _, size := range []int{limit, limit + 1, 100 * limit} {
-			t.Run(fmt.Sprintf("%s/%d", encoding, size), func(t *testing.T) {
-				var packed bytes.Buffer
-				w := newWriter(&packed)
-				w.Write(make([]byte, size))
-				w.Close()
-
-				got, err := decompressBodyLimit(packed.Bytes(), encoding, limit)
-				if size <= limit {
-					if err != nil || len(got) != size {
-						t.Fatalf("got %d bytes, err %v, want %d bytes", len(got), err, size)
-					}
-					return
-				}
-				if err == nil || got != nil {
-					t.Fatalf("got %d bytes, err %v, want an error and no body", len(got), err)
-				}
-			})
-		}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%s/%d", c.encoding, c.size), func(t *testing.T) {
+			got, err := decompressBodyLimit(packZeros(t, c.encoding, c.size), c.encoding, limit)
+			if c.fits && (err != nil || len(got) != c.size) {
+				t.Fatalf("got %d bytes, err %v, want %d bytes", len(got), err, c.size)
+			}
+			if !c.fits && (err == nil || got != nil) {
+				t.Fatalf("got %d bytes, err %v, want an error and no body", len(got), err)
+			}
+		})
 	}
 }
 

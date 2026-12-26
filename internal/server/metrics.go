@@ -642,9 +642,11 @@ func decompressBodyLimit(body []byte, encoding string, limit int64) ([]byte, err
 	default:
 		return body, nil
 	}
-	defer reader.Close()
 
 	decoded, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if closeErr := reader.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return nil, err
 	}
