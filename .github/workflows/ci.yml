@@ -108,7 +108,7 @@ jobs:
           github.event.pull_request.draft != true &&
           steps.manifest.outputs.present == 'true'
         env:
-          PRAETOR_REF: 3af1b0452ea36c45144458b88e599993fb9dcdd9
+          PRAETOR_REF: 1715f4ebef1baa3d015fa55c1f0a00b0432483c7
         run: |
           set -euo pipefail
           go install "github.com/cordanaLLM/praetor/cmd/standardsctl@${PRAETOR_REF}"
