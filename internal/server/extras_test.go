@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -52,6 +53,38 @@ func TestServer_DecompressBody(t *testing.T) {
 				t.Errorf("got %q, want %q", got, plain)
 			}
 		})
+	}
+}
+
+func TestServer_DecompressBodyLimit(t *testing.T) {
+	const limit = 1 << 10
+	encoders := map[string]func(io.Writer) io.WriteCloser{
+		"gzip": func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) },
+		"deflate": func(w io.Writer) io.WriteCloser {
+			fw, _ := flate.NewWriter(w, flate.BestCompression)
+			return fw
+		},
+	}
+	for encoding, newWriter := range encoders {
+		for _, size := range []int{limit, limit + 1, 100 * limit} {
+			t.Run(fmt.Sprintf("%s/%d", encoding, size), func(t *testing.T) {
+				var packed bytes.Buffer
+				w := newWriter(&packed)
+				w.Write(make([]byte, size))
+				w.Close()
+
+				got, err := decompressBodyLimit(packed.Bytes(), encoding, limit)
+				if size <= limit {
+					if err != nil || len(got) != size {
+						t.Fatalf("got %d bytes, err %v, want %d bytes", len(got), err, size)
+					}
+					return
+				}
+				if err == nil || got != nil {
+					t.Fatalf("got %d bytes, err %v, want an error and no body", len(got), err)
+				}
+			})
+		}
 	}
 }
 
