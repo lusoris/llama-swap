@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -50,6 +51,54 @@ func TestServer_DecompressBody(t *testing.T) {
 			}
 			if !bytes.Equal(got, plain) {
 				t.Errorf("got %q, want %q", got, plain)
+			}
+		})
+	}
+}
+
+// packZeros returns size zero bytes compressed with encoding.
+func packZeros(t *testing.T, encoding string, size int) []byte {
+	t.Helper()
+	var packed bytes.Buffer
+	var w io.WriteCloser = gzip.NewWriter(&packed)
+	if encoding == "deflate" {
+		fw, err := flate.NewWriter(&packed, flate.BestCompression)
+		if err != nil {
+			t.Fatalf("flate.NewWriter: %v", err)
+		}
+		w = fw
+	}
+	if _, err := w.Write(make([]byte, size)); err != nil {
+		t.Fatalf("write %s body: %v", encoding, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close %s body: %v", encoding, err)
+	}
+	return packed.Bytes()
+}
+
+func TestServer_DecompressBodyLimit(t *testing.T) {
+	const limit = 1 << 10
+	cases := []struct {
+		encoding string
+		size     int
+		fits     bool
+	}{
+		{"gzip", limit, true},
+		{"gzip", limit + 1, false},
+		{"gzip", 100 * limit, false},
+		{"deflate", limit, true},
+		{"deflate", limit + 1, false},
+		{"deflate", 100 * limit, false},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%s/%d", c.encoding, c.size), func(t *testing.T) {
+			got, err := decompressBodyLimit(packZeros(t, c.encoding, c.size), c.encoding, limit)
+			if c.fits && (err != nil || len(got) != c.size) {
+				t.Fatalf("got %d bytes, err %v, want %d bytes", len(got), err, c.size)
+			}
+			if !c.fits && (err == nil || got != nil) {
+				t.Fatalf("got %d bytes, err %v, want an error and no body", len(got), err)
 			}
 		})
 	}
