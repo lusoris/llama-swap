@@ -16,7 +16,7 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/tailcat v0.8.0
-	github.com/tidwall/gjson v1.21.3
+	github.com/tidwall/gjson v1.22.1
 	github.com/tidwall/sjson v1.2.12
 	github.com/yusufpapurcu/wmi v1.2.4
 	golang.org/x/sync v0.25.0
@@ -27,7 +27,7 @@ require (
 	k8s.io/client-go v0.38.0
 	modernc.org/sqlite v1.64.0
 	sigs.k8s.io/yaml v1.6.0
-	tailscale.com v1.106.7
+	tailscale.com v1.106.8
 )
 
 require (
@@ -119,8 +119,8 @@ require (
 	github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc // indirect
 	github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea // indirect
 	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 // indirect
-	github.com/tidwall/match v1.2.0 // indirect
-	github.com/tidwall/pretty v1.3.1 // indirect
+	github.com/tidwall/match v1.2.2 // indirect
+	github.com/tidwall/pretty v1.3.2 // indirect
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect

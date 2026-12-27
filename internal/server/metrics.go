@@ -141,28 +141,7 @@ func activitySource(r *http.Request) string {
 // can be inspected without storing unreadable raw response bytes. reqBody and
 // reqHeaders are the request data buffered before dispatch.
 func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
-	tm := ActivityLogEntry{
-		Timestamp:       time.Now(),
-		Model:           modelID,
-		ReqPath:         r.URL.Path,
-		RespContentType: recorder.Header().Get("Content-Type"),
-		RespStatusCode:  recorder.Status(),
-		DurationMs:      int(time.Since(recorder.StartTime()).Milliseconds()),
-	}
-	tm.Src = activitySource(r)
-
-	if ctxData, ok := swaputil.ReadContext(r.Context()); ok && len(ctxData.Metadata) > 0 {
-		tm.Metadata = make(map[string]string, len(ctxData.Metadata))
-		for k, v := range ctxData.Metadata {
-			tm.Metadata[k] = v
-		}
-	}
-	if selectorID := selectorFromContext(r.Context()); selectorID != "" {
-		if tm.Metadata == nil {
-			tm.Metadata = make(map[string]string)
-		}
-		tm.Metadata["selector"] = selectorID
-	}
+	tm := newActivityEntry(modelID, r, recorder)
 
 	queueAndEmit := func() {
 		stored, ok := mp.queueMetrics(tm)
@@ -186,18 +165,7 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 	}
 
 	if recorder.Status() != http.StatusOK {
-		mp.logger.Warnf("non-200 response, recording partial metrics: status=%d, path=%s", recorder.Status(), r.URL.Path)
-		decoded, decErr := mp.decodeResponseBody(recorder, r.URL.Path)
-		tm.ErrorMsg = failedErrorMessage(recorder.Status(), decoded, decErr)
-		stored, ok := mp.queueMetrics(tm)
-		if !ok {
-			return
-		}
-		tm = stored
-		// Capture the request only; the failure is surfaced via ErrorMsg
-		// rather than storing the (possibly undisplayable) response body.
-		tm.HasCapture = mp.storeCapture(tm.ID, r, recorder, cf&^captureRespBody, reqBody, reqHeaders, nil)
-		mp.emitMetric(tm)
+		mp.recordFailure(tm, r, recorder, cf, reqBody, reqHeaders)
 		return
 	}
 
@@ -219,37 +187,7 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 		body = decoded
 	}
 
-	if strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream") {
-		if parsed, err := processStreamingResponse(modelID, recorder.StartTime(), body); err != nil {
-			mp.logger.Warnf("error processing streaming response: %v, path=%s, recording minimal metrics", err, r.URL.Path)
-		} else {
-			tm.Tokens = parsed.Tokens
-			tm.DurationMs = parsed.DurationMs
-		}
-	} else if gjson.ValidBytes(body) {
-		parsed := gjson.ParseBytes(body)
-		usage := parsed.Get("usage")
-		timings := parsed.Get("timings")
-		responseMetrics := parsed.Get("metrics")
-
-		// /infill responses are arrays; timings live in the last element (#463).
-		if strings.HasPrefix(r.URL.Path, "/infill") {
-			if arr := parsed.Array(); len(arr) > 0 {
-				timings = arr[len(arr)-1].Get("timings")
-			}
-		}
-
-		if usage.Exists() || timings.Exists() || responseMetrics.Exists() {
-			if parsedMetrics, err := parseMetrics(modelID, recorder.StartTime(), usage, timings, responseMetrics); err != nil {
-				mp.logger.Warnf("error parsing metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
-			} else {
-				tm.Tokens = parsedMetrics.Tokens
-				tm.DurationMs = parsedMetrics.DurationMs
-			}
-		}
-	} else {
-		mp.logger.Warnf("metrics: invalid JSON in response body path=%s, recording minimal metrics", r.URL.Path)
-	}
+	mp.applyBodyMetrics(&tm, modelID, r, recorder, body)
 
 	stored, ok := mp.queueMetrics(tm)
 	if !ok {
@@ -258,6 +196,91 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 	tm = stored
 	tm.HasCapture = mp.storeCapture(tm.ID, r, recorder, cf, reqBody, reqHeaders, body)
 	mp.emitMetric(tm)
+}
+
+// newActivityEntry starts the entry of a request with its response data and
+// the metadata of the request context.
+func newActivityEntry(modelID string, r *http.Request, recorder *responseBodyCopier) ActivityLogEntry {
+	tm := ActivityLogEntry{
+		Timestamp:       time.Now(),
+		Model:           modelID,
+		ReqPath:         r.URL.Path,
+		RespContentType: recorder.Header().Get("Content-Type"),
+		RespStatusCode:  recorder.Status(),
+		DurationMs:      int(time.Since(recorder.StartTime()).Milliseconds()),
+	}
+	tm.Src = activitySource(r)
+
+	if ctxData, ok := swaputil.ReadContext(r.Context()); ok && len(ctxData.Metadata) > 0 {
+		tm.Metadata = make(map[string]string, len(ctxData.Metadata))
+		for k, v := range ctxData.Metadata {
+			tm.Metadata[k] = v
+		}
+	}
+	if selectorID := selectorFromContext(r.Context()); selectorID != "" {
+		if tm.Metadata == nil {
+			tm.Metadata = make(map[string]string)
+		}
+		tm.Metadata["selector"] = selectorID
+	}
+	return tm
+}
+
+// recordFailure stores and emits the entry of a non-200 response.
+func (mp *metricsMonitor) recordFailure(tm ActivityLogEntry, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
+	mp.logger.Warnf("non-200 response, recording partial metrics: status=%d, path=%s", recorder.Status(), r.URL.Path)
+	decoded, decErr := mp.decodeResponseBody(recorder, r.URL.Path)
+	tm.ErrorMsg = failedErrorMessage(recorder.Status(), decoded, decErr)
+	stored, ok := mp.queueMetrics(tm)
+	if !ok {
+		return
+	}
+	tm = stored
+	// Capture the request only; the failure is surfaced via ErrorMsg
+	// rather than storing the (possibly undisplayable) response body.
+	tm.HasCapture = mp.storeCapture(tm.ID, r, recorder, cf&^captureRespBody, reqBody, reqHeaders, nil)
+	mp.emitMetric(tm)
+}
+
+// applyBodyMetrics fills the token metrics of tm from a decoded response body,
+// a stream or one JSON document.
+func (mp *metricsMonitor) applyBodyMetrics(tm *ActivityLogEntry, modelID string, r *http.Request, recorder *responseBodyCopier, body []byte) {
+	if strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream") {
+		if parsed, err := processStreamingResponse(modelID, recorder.StartTime(), body); err != nil {
+			mp.logger.Warnf("error processing streaming response: %v, path=%s, recording minimal metrics", err, r.URL.Path)
+		} else {
+			tm.Tokens = parsed.Tokens
+			tm.DurationMs = parsed.DurationMs
+		}
+	} else if gjson.ValidBytes(body) {
+		mp.applyJSONMetrics(tm, modelID, r, recorder, body)
+	} else {
+		mp.logger.Warnf("metrics: invalid JSON in response body path=%s, recording minimal metrics", r.URL.Path)
+	}
+}
+
+// applyJSONMetrics fills the token metrics of tm from one valid JSON document.
+func (mp *metricsMonitor) applyJSONMetrics(tm *ActivityLogEntry, modelID string, r *http.Request, recorder *responseBodyCopier, body []byte) {
+	parsed := gjson.ParseBytes(body)
+	usage := parsed.Get("usage")
+	timings := parsed.Get("timings")
+	responseMetrics := parsed.Get("metrics")
+
+	// /infill responses are arrays; timings live in the last element (#463).
+	if strings.HasPrefix(r.URL.Path, "/infill") {
+		if arr := parsed.Array(); len(arr) > 0 {
+			timings = arr[len(arr)-1].Get("timings")
+		}
+	}
+
+	if usage.Exists() || timings.Exists() || responseMetrics.Exists() {
+		if parsedMetrics, err := parseMetrics(modelID, recorder.StartTime(), usage, timings, responseMetrics); err != nil {
+			mp.logger.Warnf("error parsing metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
+		} else {
+			tm.Tokens = parsedMetrics.Tokens
+			tm.DurationMs = parsedMetrics.DurationMs
+		}
+	}
 }
 
 // storeCapture assembles a ReqRespCapture for id, honoring the captureFields
@@ -391,15 +414,53 @@ func extractUsageTokens(usage gjson.Result) (input, output, cached int64, ok boo
 	return
 }
 
+// streamTotals accumulates the metrics of a stream over its data payloads.
+type streamTotals struct {
+	inputTokens, outputTokens int64
+	cachedTokens              int64
+	hasAny                    bool
+	usage                     gjson.Result
+	timings                   gjson.Result
+	responseMetrics           gjson.Result
+}
+
+// add reads one JSON payload of the stream.
+func (t *streamTotals) add(parsed gjson.Result) {
+	for _, path := range usagePaths {
+		u := parsed.Get(path)
+		if !u.Exists() {
+			continue
+		}
+		i, o, c, ok := extractUsageTokens(u)
+		if !ok {
+			continue
+		}
+		t.hasAny = true
+		if i > 0 {
+			t.inputTokens = i
+		}
+		if o > 0 {
+			t.outputTokens = o
+		}
+		if c >= 0 {
+			t.cachedTokens = c
+		}
+		// Remember the last usage block so buildMetrics can read the
+		// backend rates it embeds there.
+		t.usage = u
+	}
+	if v := parsed.Get("timings"); v.Exists() {
+		t.timings = v
+		t.hasAny = true
+	}
+	if v := parsed.Get("metrics"); v.Exists() {
+		t.responseMetrics = v
+		t.hasAny = true
+	}
+}
+
 func processStreamingResponse(modelID string, start time.Time, body []byte) (ActivityLogEntry, error) {
-	var (
-		inputTokens, outputTokens int64
-		cachedTokens              int64 = -1
-		hasAny                    bool
-		usage                     gjson.Result
-		timings                   gjson.Result
-		responseMetrics           gjson.Result
-	)
+	totals := streamTotals{cachedTokens: -1}
 
 	prefix := []byte("data:")
 	for offset := 0; offset < len(body); {
@@ -424,46 +485,14 @@ func processStreamingResponse(modelID string, start time.Time, body []byte) (Act
 		if !gjson.ValidBytes(data) {
 			continue
 		}
-		parsed := gjson.ParseBytes(data)
-
-		for _, path := range usagePaths {
-			u := parsed.Get(path)
-			if !u.Exists() {
-				continue
-			}
-			i, o, c, ok := extractUsageTokens(u)
-			if !ok {
-				continue
-			}
-			hasAny = true
-			if i > 0 {
-				inputTokens = i
-			}
-			if o > 0 {
-				outputTokens = o
-			}
-			if c >= 0 {
-				cachedTokens = c
-			}
-			// Remember the last usage block so buildMetrics can read the
-			// backend rates it embeds there.
-			usage = u
-		}
-		if t := parsed.Get("timings"); t.Exists() {
-			timings = t
-			hasAny = true
-		}
-		if m := parsed.Get("metrics"); m.Exists() {
-			responseMetrics = m
-			hasAny = true
-		}
+		totals.add(gjson.ParseBytes(data))
 	}
 
-	if !hasAny {
+	if !totals.hasAny {
 		return ActivityLogEntry{}, fmt.Errorf("no valid JSON data found in stream")
 	}
 
-	return buildMetrics(modelID, start, inputTokens, outputTokens, cachedTokens, usage, timings, responseMetrics), nil
+	return buildMetrics(modelID, start, totals.inputTokens, totals.outputTokens, totals.cachedTokens, totals.usage, totals.timings, totals.responseMetrics), nil
 }
 
 func parseMetrics(modelID string, start time.Time, usage, timings, responseMetrics gjson.Result) (ActivityLogEntry, error) {
@@ -477,53 +506,93 @@ func parseMetrics(modelID string, start time.Time, usage, timings, responseMetri
 // and oMLX embed rates in the usage block, which supplies base rates
 // when timings and metrics are absent.
 func buildMetrics(modelID string, start time.Time, inputTokens, outputTokens, cachedTokens int64, usage, timings, responseMetrics gjson.Result) ActivityLogEntry {
-	wallDurationMs := int(time.Since(start).Milliseconds())
-	durationMs := wallDurationMs
-	tokensPerSecond := -1.0
-	promptPerSecond := -1.0
-	draftTokens := -1
-	draftAccTokens := -1
-
-	// TabbyAPI reports prompt/completion rates and total time inside its usage
-	// block. These are base values that llama-server timings and vLLM metrics
-	// override when present.
+	m := metricValues{
+		durationMs:      int(time.Since(start).Milliseconds()),
+		inputTokens:     inputTokens,
+		outputTokens:    outputTokens,
+		cachedTokens:    cachedTokens,
+		tokensPerSecond: -1,
+		promptPerSecond: -1,
+		draftTokens:     -1,
+		draftAccTokens:  -1,
+	}
 	if usage.Exists() {
-		if v := usage.Get("prompt_tokens_per_sec"); v.Exists() && v.Type != gjson.Null {
-			promptPerSecond = v.Float()
-		} else if v := usage.Get("prompt_tokens_per_second"); v.Type == gjson.Number {
-			// oMLX reports prompt throughput using the long-form suffix.
-			promptPerSecond = v.Float()
-		}
-		if v := usage.Get("completion_tokens_per_sec"); v.Exists() && v.Type != gjson.Null {
-			tokensPerSecond = v.Float()
-		} else if v := usage.Get("generation_tokens_per_second"); v.Type == gjson.Number {
-			// oMLX calls completion throughput generation throughput.
-			tokensPerSecond = v.Float()
-		}
-		if v := usage.Get("total_time"); v.Exists() {
-			if totalTimeMs := int(v.Float() * 1000); totalTimeMs > durationMs {
-				durationMs = totalTimeMs
-			}
-		}
+		m.applyUsage(usage)
 	}
-
 	if timings.Exists() {
-		inputTokens = timings.Get("prompt_n").Int()
-		outputTokens = timings.Get("predicted_n").Int()
-		promptPerSecond = timings.Get("prompt_per_second").Float()
-		tokensPerSecond = timings.Get("predicted_per_second").Float()
-		timingsDurationMs := int(timings.Get("prompt_ms").Float() + timings.Get("predicted_ms").Float())
-		if timingsDurationMs > durationMs {
-			durationMs = timingsDurationMs
-		}
-		if cachedValue := timings.Get("cache_n"); cachedValue.Exists() {
-			cachedTokens = cachedValue.Int()
-		}
-		if timings.Get("draft_n").Exists() && timings.Get("draft_n_accepted").Exists() {
-			draftTokens = int(timings.Get("draft_n").Int())
-			draftAccTokens = int(timings.Get("draft_n_accepted").Int())
+		m.applyTimings(timings)
+	}
+	m.applyResponseMetrics(responseMetrics)
+
+	return ActivityLogEntry{
+		Timestamp: time.Now(),
+		Model:     modelID,
+		Tokens: TokenMetrics{
+			CachedTokens:    int(m.cachedTokens),
+			DraftTokens:     m.draftTokens,
+			DraftAccTokens:  m.draftAccTokens,
+			InputTokens:     int(m.inputTokens),
+			OutputTokens:    int(m.outputTokens),
+			PromptPerSecond: m.promptPerSecond,
+			TokensPerSecond: m.tokensPerSecond,
+		},
+		DurationMs: m.durationMs,
+	}
+}
+
+// metricValues holds the values buildMetrics composes; a rate or draft count
+// of -1 means unknown.
+type metricValues struct {
+	durationMs                              int
+	inputTokens, outputTokens, cachedTokens int64
+	tokensPerSecond, promptPerSecond        float64
+	draftTokens, draftAccTokens             int
+}
+
+// applyUsage reads the prompt/completion rates and total time that TabbyAPI
+// reports inside its usage block. These are base values that llama-server
+// timings and vLLM metrics override when present.
+func (m *metricValues) applyUsage(usage gjson.Result) {
+	if v := usage.Get("prompt_tokens_per_sec"); v.Exists() && v.Type != gjson.Null {
+		m.promptPerSecond = v.Float()
+	} else if v := usage.Get("prompt_tokens_per_second"); v.Type == gjson.Number {
+		// oMLX reports prompt throughput using the long-form suffix.
+		m.promptPerSecond = v.Float()
+	}
+	if v := usage.Get("completion_tokens_per_sec"); v.Exists() && v.Type != gjson.Null {
+		m.tokensPerSecond = v.Float()
+	} else if v := usage.Get("generation_tokens_per_second"); v.Type == gjson.Number {
+		// oMLX calls completion throughput generation throughput.
+		m.tokensPerSecond = v.Float()
+	}
+	if v := usage.Get("total_time"); v.Exists() {
+		if totalTimeMs := int(v.Float() * 1000); totalTimeMs > m.durationMs {
+			m.durationMs = totalTimeMs
 		}
 	}
+}
+
+// applyTimings reads the token counts and rates of llama-server.
+func (m *metricValues) applyTimings(timings gjson.Result) {
+	m.inputTokens = timings.Get("prompt_n").Int()
+	m.outputTokens = timings.Get("predicted_n").Int()
+	m.promptPerSecond = timings.Get("prompt_per_second").Float()
+	m.tokensPerSecond = timings.Get("predicted_per_second").Float()
+	timingsDurationMs := int(timings.Get("prompt_ms").Float() + timings.Get("predicted_ms").Float())
+	if timingsDurationMs > m.durationMs {
+		m.durationMs = timingsDurationMs
+	}
+	if cachedValue := timings.Get("cache_n"); cachedValue.Exists() {
+		m.cachedTokens = cachedValue.Int()
+	}
+	if timings.Get("draft_n").Exists() && timings.Get("draft_n_accepted").Exists() {
+		m.draftTokens = int(timings.Get("draft_n").Int())
+		m.draftAccTokens = int(timings.Get("draft_n_accepted").Int())
+	}
+}
+
+// applyResponseMetrics reads the vLLM response metrics.
+func (m *metricValues) applyResponseMetrics(responseMetrics gjson.Result) {
 	// vLLM reports speculative decoding counts under metrics.speculative_decoding
 	// when started with --per-request-spec-decode-metrics (#1032). Both counters
 	// are required so the acceptance rate is never derived from a half-filled
@@ -532,54 +601,59 @@ func buildMetrics(modelID string, start time.Time, inputTokens, outputTokens, ca
 		drafted := spec.Get("num_draft_tokens")
 		accepted := spec.Get("num_accepted_draft_tokens")
 		if drafted.Exists() && accepted.Exists() {
-			draftTokens = int(drafted.Int())
-			draftAccTokens = int(accepted.Int())
+			m.draftTokens = int(drafted.Int())
+			m.draftAccTokens = int(accepted.Int())
 		}
 	}
 	if timeToFirstToken := responseMetrics.Get("time_to_first_token_ms"); timeToFirstToken.Exists() && timeToFirstToken.Float() > 0 {
-		cachedForRate := cachedTokens
+		cachedForRate := m.cachedTokens
 		if cachedForRate < 0 {
 			cachedForRate = 0
 		}
-		promptPerSecond = float64(inputTokens-cachedForRate) / (timeToFirstToken.Float() / 1000)
+		m.promptPerSecond = float64(m.inputTokens-cachedForRate) / (timeToFirstToken.Float() / 1000)
 	}
 	if meanInterTokenLatency := responseMetrics.Get("mean_itl_ms"); meanInterTokenLatency.Exists() && meanInterTokenLatency.Float() > 0 {
-		tokensPerSecond = 1000 / meanInterTokenLatency.Float()
-	}
-
-	return ActivityLogEntry{
-		Timestamp: time.Now(),
-		Model:     modelID,
-		Tokens: TokenMetrics{
-			CachedTokens:    int(cachedTokens),
-			DraftTokens:     draftTokens,
-			DraftAccTokens:  draftAccTokens,
-			InputTokens:     int(inputTokens),
-			OutputTokens:    int(outputTokens),
-			PromptPerSecond: promptPerSecond,
-			TokensPerSecond: tokensPerSecond,
-		},
-		DurationMs: durationMs,
+		m.tokensPerSecond = 1000 / meanInterTokenLatency.Float()
 	}
 }
 
+// maxDecodedBodySize caps a decompressed response body kept for metrics and
+// captures. The client gets its response unchanged either way.
+const maxDecodedBodySize = maxRequestBodySize
+
 // decompressBody decompresses the body based on the Content-Encoding header.
 func decompressBody(body []byte, encoding string) ([]byte, error) {
+	return decompressBodyLimit(body, encoding, maxDecodedBodySize)
+}
+
+// decompressBodyLimit is decompressBody with an explicit cap: a body that
+// decodes to more than limit bytes is an error, never a silent cut.
+func decompressBodyLimit(body []byte, encoding string, limit int64) ([]byte, error) {
+	var reader io.ReadCloser
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "gzip":
-		reader, err := gzip.NewReader(bytes.NewReader(body))
+		gz, err := gzip.NewReader(bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
-		defer reader.Close()
-		return io.ReadAll(reader)
+		reader = gz
 	case "deflate":
-		reader := flate.NewReader(bytes.NewReader(body))
-		defer reader.Close()
-		return io.ReadAll(reader)
+		reader = flate.NewReader(bytes.NewReader(body))
 	default:
 		return body, nil
 	}
+
+	decoded, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if closeErr := reader.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(decoded)) > limit {
+		return nil, fmt.Errorf("decompressed body exceeds %d bytes", limit)
+	}
+	return decoded, nil
 }
 
 // filterAcceptEncoding filters Accept-Encoding to only gzip/deflate so response
