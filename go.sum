@@ -345,8 +345,8 @@ github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 h1:+09PwX5h
 github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
 github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e h1:zOGKqN5D5hHhiYUp091JqK7DPCqSARyUfduhGUY8Bek=
 github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e/go.mod h1:orPd6JZXXRyuDusYilywte7k094d7dycXXU5YnWsrwg=
-github.com/tidwall/gjson v1.22.2 h1:AlQkGFBbKQkRpU5F7VeHZz66aai/QZLfQlqhQjvnwI4=
-github.com/tidwall/gjson v1.22.2/go.mod h1:+wDZkE4V8QFjojE2MlDrNjac7Y6B8iYqy1x1ZnRPKiM=
+github.com/tidwall/gjson v1.22.3 h1:M7rBl3iKcBT5e7pFHa569+YY1vRXU+kpM8kv/n9f1eY=
+github.com/tidwall/gjson v1.22.3/go.mod h1:+wDZkE4V8QFjojE2MlDrNjac7Y6B8iYqy1x1ZnRPKiM=
 github.com/tidwall/match v1.2.3 h1:6dLWMN3tdDduFuDI+A8hksuu8mGlZoLPseQsBTvZYls=
 github.com/tidwall/match v1.2.3/go.mod h1:eRSPERbgtNPcGhD8UCthc6PmLEQXEWd3PRB5JTxsfmM=
 github.com/tidwall/pretty v1.3.2 h1:RSlacwcUOPzWCA+lgPeO36/KgEBIHESLawMtVh7TkMI=
