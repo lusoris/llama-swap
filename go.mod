@@ -16,7 +16,7 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/stretchr/testify v1.12.1
 	github.com/tailscale/tailcat v0.8.0
-	github.com/tidwall/gjson v1.22.2
+	github.com/tidwall/gjson v1.22.3
 	github.com/tidwall/sjson v1.2.13
 	github.com/yusufpapurcu/wmi v1.2.4
 	golang.org/x/sync v0.25.0
